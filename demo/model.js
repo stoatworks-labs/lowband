@@ -12,10 +12,14 @@
  *   source/Clock.cpp      the part that runs with the unit declared (lbtest's
  *                         case and this page's): origin + offset in double, a
  *                         jump of one nominal frame on a backward or
- *                         over-long delta. The unit vote never runs here.
+ *                         over-long delta, an instant drawn again (a host
+ *                         time moved by under 0.5 ms) moving nothing for up
+ *                         to 8 draws. The unit vote never runs here.
  *   source/Lowband.cpp    the constructor's parameters (DECLARATIONS) and the
  *                         head of ProcessOpenGL: the settings, the raster, the
- *                         clock and the video frame (`Instance.beginFrame`)
+ *                         clock and the video frame (`Instance.beginFrame`),
+ *                         and whether the draw shows the deck's last picture
+ *                         again (a repeat of the instant, nothing changed)
  *
  * The signal chain itself is demo/engine.js and the filters demo/dsp.js.
  * `demo/tools/check_port.sh` compiles the plugin's own C++ and compares.
@@ -289,9 +293,16 @@ export const controls = {
 
 export const kMaxFrameSeconds = 0.5;
 export const kNominalFrameSeconds = 1.0 / 60.0;
+export const kRepeatSeconds = 0.0005;
+export const kMaxRepeats = 8;
 
 export class Clock {
-  constructor() { this.reset(); }
+  constructor() {
+    // Not reset(): Clock::Reset keeps the last host time and the repeat run.
+    this.lastRawTime = -1.0;
+    this.repeatRun = 0;
+    this.reset();
+  }
 
   reset() {
     this.started = false;
@@ -300,10 +311,26 @@ export class Clock {
     this.offset = 0.0;
     this.now = 0.0;
     this.jumped = false;
+    this.repeated = false;
   }
 
   update(hostTime) {
     this.jumped = false;
+    this.repeated = false;
+    // The same instant drawn again: nothing moves, for up to kMaxRepeats in
+    // a row; past that the host clock has stopped and every draw counts.
+    if (hostTime >= 0.0 && this.lastRawTime >= 0.0) {
+      const moved = (hostTime - this.lastRawTime) * 1.0;
+      if (moved >= 0.0 && moved < kRepeatSeconds) {
+        if (++this.repeatRun <= kMaxRepeats) {
+          this.repeated = true;
+          return;
+        }
+      } else {
+        this.repeatRun = 0;
+      }
+    }
+    if (hostTime >= 0.0) this.lastRawTime = hostTime;
     const scaled = hostTime * 1.0;
     if (!this.started) {
       this.started = true;
@@ -366,9 +393,16 @@ export const DECLARATIONS = [
   { index: PT.MIX, name: 'Mix', type: 'standard', group: 'Monitor', default: DEFAULTS[PT.MIX] },
 ];
 
+/** Lowband.cpp's sameDeck: two frames' settings make the same deck's picture. */
+export const sameDeck = (a, b) => a.standard === b.standard && a.recording === b.recording && a.deck === b.deck
+  && a.noise === b.noise && a.cnrDb === b.cnrDb && a.clogMetres === b.clogMetres
+  && a.dropoutsPerFrame === b.dropoutsPerFrame && a.syncAgc === b.syncAgc && a.videoFrame === b.videoFrame
+  && a.perturb === b.perturb;
+
 /**
  * The plugin instance's CPU state across frames: the clock, the host time
- * SetTime last handed over, the last host size. Lowband's members of the
+ * SetTime last handed over, the last host size, and what the lines texture
+ * holds (whose settings, from what host size). Lowband's members of the
  * same names; the test hooks (perturb, quiet, the forced dropout) are what
  * the shipped plugin carries: off.
  */
@@ -379,6 +413,12 @@ export class Instance {
     this.hostTime = 0.0;
     this.lastWidth = 0;
     this.lastHeight = 0;
+    this.lastSettings = null;
+    this.linesW = 0;
+    this.linesH = 0;
+    this.linesValid = false;
+    this.linesHostW = 0;
+    this.linesHostH = 0;
   }
 
   /** Lowband::SetTime. */
@@ -390,7 +430,11 @@ export class Instance {
   /**
    * The head of Lowband::ProcessOpenGL, up to the buffers: the settings from
    * the parameter floats, the standard's raster, the clock and the video
-   * frame. `params` are the plugin's floats in ParamID order.
+   * frame. `params` are the plugin's floats in ParamID order. `redraw` is
+   * the plugin's: a repeat of the instant with the same settings and host
+   * size, which runs the display pass alone on the deck's last picture.
+   * This assumes the frame then completes (every check_port frame does);
+   * the page schedules its own frames and does not read it.
    */
   beginFrame(params, W, H) {
     const p = params.map(f32);
@@ -416,7 +460,19 @@ export class Instance {
     this.lastHeight = H;
     this.clock.update(this.hostTimeSeen ? this.hostTime : -1.0);
     s.videoFrame = Math.floor(this.clock.now * st.frameRate());
-    return { settings: s, mixAmount, P, N, seconds: this.clock.now };
+
+    // A repeat draw of the instant with nothing changed: the deck's last picture.
+    const redraw = this.clock.repeated && this.linesValid && W === this.linesHostW && H === this.linesHostH
+      && this.linesW === P && this.linesH === N && this.lastSettings !== null && sameDeck(s, this.lastSettings);
+    this.lastSettings = s;
+    this.linesW = P;
+    this.linesH = N;
+    if (!redraw) {
+      this.linesValid = true;
+      this.linesHostW = W;
+      this.linesHostH = H;
+    }
+    return { settings: s, mixAmount, P, N, seconds: this.clock.now, redraw };
   }
 }
 

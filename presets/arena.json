@@ -1,0 +1,79 @@
+{
+  "SW Lowband": {
+    "kind": "effect",
+    "uid": "LB01",
+    "keep": [
+      "Opacity",
+      "Standard",
+      "Mix"
+    ],
+    "presets": [
+      {
+        "name": "Wrong Deck",
+        "params": {
+          "Recording": "Hi8",
+          "Deck": "Video8",
+          "Tape Noise": 0.6,
+          "Dropouts": 0.15,
+          "Head Clog": 0.4,
+          "Sync AGC": false
+        }
+      },
+      {
+        "name": "Wrong Deck with AGC",
+        "params": {
+          "Recording": "Hi8",
+          "Deck": "Video8",
+          "Tape Noise": 0.4,
+          "Dropouts": 0.1,
+          "Head Clog": 0.25,
+          "Sync AGC": true
+        }
+      },
+      {
+        "name": "Home Video8",
+        "params": {
+          "Recording": "Video8",
+          "Deck": "Video8",
+          "Tape Noise": 0.3,
+          "Dropouts": 0.1,
+          "Head Clog": 0.15,
+          "Sync AGC": false
+        }
+      },
+      {
+        "name": "Hi8 Camcorder",
+        "params": {
+          "Recording": "Hi8",
+          "Deck": "Hi8",
+          "Tape Noise": 0.25,
+          "Dropouts": 0.08,
+          "Head Clog": 0.15,
+          "Sync AGC": false
+        }
+      },
+      {
+        "name": "Clogged Heads",
+        "params": {
+          "Recording": "Hi8",
+          "Deck": "Video8",
+          "Tape Noise": 0.75,
+          "Dropouts": 0.3,
+          "Head Clog": 1.0,
+          "Sync AGC": false
+        }
+      },
+      {
+        "name": "Chewed Tape",
+        "params": {
+          "Recording": "Video8",
+          "Deck": "Video8",
+          "Tape Noise": 0.85,
+          "Dropouts": 0.6,
+          "Head Clog": 0.6,
+          "Sync AGC": false
+        }
+      }
+    ]
+  }
+}

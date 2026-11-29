@@ -46,6 +46,8 @@ enum Perturb : int
 	kPerturbHi8AtVideo8Tip    = 1 << 8,///< Hi8 written from Video8's sync tip (--carrier must fail)
 	kPerturbRisingOnly        = 1 << 9,///< the demodulator counts only rising crossings (--matched must fail; a
 	                                  ///< carrier offset would not: the back-porch clamp takes any DC out)
+	kPerturbEveryDraw         = 1 << 10,///< every draw runs the engine, a repeat of the instant too, as 0.1.0 did
+	                                    ///< (--instant must fail)
 };
 
 //---------------------------------------------------------------------------

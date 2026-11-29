@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.15)
 
 project(Lowband
-    VERSION 0.1.0
+    VERSION 0.1.1
     LANGUAGES CXX
 )
 
@@ -70,6 +70,7 @@ add_library(lowband_core OBJECT
     source/StoatworksAboutParams.h
     source/Diag.h
     source/Diag.cpp
+    source/GLState.h
     source/Dsp.h
     source/Dsp.cpp
     source/Model.h
@@ -86,12 +87,21 @@ add_library(lowband_core OBJECT
     source/Clock.cpp
     source/Lowband.h
     source/Lowband.cpp
+    source/ArenaPresets.h
+    source/ArenaPresets.cpp
 )
 
 target_include_directories(lowband_core PUBLIC source)
 target_link_libraries(lowband_core PUBLIC ffgl::sdk)
 target_compile_definitions(lowband_core PUBLIC LOWBAND_VERSION="${PROJECT_VERSION}")
 set_target_properties(lowband_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Arena-native presets (presets/arena/**.xml, built by arena_presets.py),
+# written into Resolume's preset folder on first load under a ledger keyed by
+# LB01. See source/ArenaPresets.h.
+# Anywhere but Resolume it writes nothing.
+include(cmake/ArenaPresets.cmake)
+arena_presets_embed(lowband_core "${CMAKE_CURRENT_SOURCE_DIR}/presets/arena" LB01)
 
 find_package(Threads REQUIRED)
 target_link_libraries(lowband_core PUBLIC Threads::Threads)

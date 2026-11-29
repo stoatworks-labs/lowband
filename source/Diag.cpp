@@ -7,6 +7,8 @@
 
 #if defined( _WIN32 )
 	#include <windows.h>
+#else
+	#include <sys/stat.h>
 #endif
 
 namespace lowband::diag
@@ -18,6 +20,9 @@ constexpr const char* kAppName = "lowband";
 std::mutex g_mutex;
 std::string g_path;
 bool g_ready = false;
+
+/// The first line of every process's log, written before the first message.
+const char* const kLoadedLine = "plugin loaded build=" __DATE__ " " __TIME__;
 
 std::string environmentVariable( const char* name )
 {
@@ -67,8 +72,12 @@ void createDirectories( const std::string& path )
 	}
 	CreateDirectoryA( path.c_str(), nullptr );
 #else
-	std::string command = "mkdir -p '" + path + "'";
-	(void)std::system( command.c_str() );
+	//mkdir(2) a component at a time, not `mkdir -p` through std::system: a
+	//fork and an exec is milliseconds, and a quote in the path (in $HOME,
+	//say) is a shell syntax error that makes no folder and so no log.
+	for( size_t i = 1; i <= path.size(); ++i )
+		if( i == path.size() || path[ i ] == '/' )
+			(void)::mkdir( path.substr( 0, i ).c_str(), 0755 );
 #endif
 }
 
@@ -86,31 +95,19 @@ std::string timestamp( const char* format )
 	return buffer;
 }
 
-void write( const char* level, const std::string& message )
+void line( std::ofstream& file, const char* level, const std::string& message )
 {
-	std::lock_guard<std::mutex> lock( g_mutex );
-	if( !g_ready )
-		return;
-
-	// Opened and closed per line rather than held open. An effect logs a
-	// handful of lines per session, and a plugin holding a file handle open
-	// for the life of the host is a worse trade than the open() cost. It also
-	// means nothing is buffered when the host exits.
-	std::ofstream file( g_path, std::ios::app );
-	if( !file )
-		return;
 	file << timestamp( "%Y-%m-%dT%H:%M:%S" ) << " " << level << " " << kAppName << ": " << message
 		 << std::endl;
 }
-} // namespace
 
-void init()
+/// The folder and the file, decided and made on the first line of the
+/// process, under the lock. Never in a constructor (see Diag.h).
+void openLog( std::ofstream& file )
 {
+	bool first = false;
+	if( !g_ready )
 	{
-		std::lock_guard<std::mutex> lock( g_mutex );
-		if( g_ready )
-			return;
-
 		const std::string directory = logDirectory();
 		createDirectories( directory );
 #if defined( _WIN32 )
@@ -119,9 +116,34 @@ void init()
 		g_path = directory + "/" + kAppName + "." + timestamp( "%Y-%m-%d" ) + ".log";
 #endif
 		g_ready = true;
+		first   = true;
 	}
 
-	info( std::string( "plugin loaded build=" ) + __DATE__ + " " + __TIME__ );
+	// Opened and closed per line rather than held open. An effect logs a
+	// handful of lines per session, and a plugin holding a file handle open
+	// for the life of the host is a worse trade than the open() cost. It also
+	// means nothing is buffered when the host exits.
+	file.open( g_path, std::ios::app );
+	if( file && first )
+		line( file, "INFO ", kLoadedLine );
+}
+
+void write( const char* level, const std::string& message )
+{
+	std::lock_guard<std::mutex> lock( g_mutex );
+	std::ofstream file;
+	openLog( file );
+	if( !file )
+		return;
+	line( file, level, message );
+}
+} // namespace
+
+void init()
+{
+	std::lock_guard<std::mutex> lock( g_mutex );
+	std::ofstream file;
+	openLog( file );
 }
 
 void info( const std::string& message )

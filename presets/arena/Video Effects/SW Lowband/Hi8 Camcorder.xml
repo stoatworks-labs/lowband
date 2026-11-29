@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<Preset name="Hi8 Camcorder" uniqueId="LB01" className="SW Lowband">
+  <versionInfo name="Resolume Arena" majorVersion="7" minorVersion="29" microVersion="0" revision="33052"/>
+  <RenderPass name="SW Lowband" type="DryWetEffect" uniqueTypeId="LB01" uniqueId="1250732974842" baseType="DryWetEffect">
+    <Params name="Params">
+    </Params>
+    <RenderPass name="SW Lowband" type="FFGLEffect" uniqueTypeId="LB01" uniqueId="8577646109730" baseType="Effect" dwType="Effect">
+      <Params name="Params">
+        <ParamChoice name="Recording" T="FLOAT" default="1" value="1" storeChoices="0"/>
+        <ParamRange name="Tape Noise" T="DOUBLE" default="0.6000000238418579" value="0.25">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <ParamRange name="Dropouts" T="DOUBLE" default="0.15000000596046448" value="0.08">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <ParamChoice name="Deck" T="FLOAT" default="0" value="1" storeChoices="0"/>
+        <ParamRange name="Head Clog" T="DOUBLE" default="0.4000000059604645" value="0.15">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <Param name="Sync AGC" T="BOOL" default="0" value="0"/>
+      </Params>
+      <FFGLPlugin name="FFGLPlugin" uniqueId="LB01"/>
+    </RenderPass>
+  </RenderPass>
+</Preset>

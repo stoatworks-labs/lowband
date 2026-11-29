@@ -4,7 +4,7 @@
 //   node demo/tools/check_port.mjs [--keep DIR] [--quick]
 //
 // Run by demo/tools/check_port.sh, which tools/verify.sh calls. --quick runs
-// three of the ten scenarios; --keep leaves the reference builds, intakes and
+// three of the eleven scenarios; --keep leaves the reference builds, intakes and
 // uploads in DIR; LB_ALL=1 prints every difference, not the first sixteen.
 //
 // What it does. It pastes four pieces of the plugin into refport.cpp's
@@ -21,7 +21,9 @@
 // and per frame the clock, the video frame, the settings, the sync depth,
 // gain and porch, the deck's delay, every buffer allocated, the read-back,
 // every pass with its textures and uniforms, and THE DECK'S PICTURE AS
-// UPLOADED, every float. The port then runs the same scenarios, the frame's
+// UPLOADED, every float -- or, on a repeat draw of an instant that shows the
+// deck's last picture again, that nothing was read back, run or uploaded.
+// The port then runs the same scenarios, the frame's
 // lines split across "workers" the way the page splits them, and the two
 // are compared: every int exact, every float and double by its bits.
 //
@@ -33,7 +35,7 @@
 // high halves of the 64-bit seeds are exercised only at zero.
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -90,6 +92,7 @@ function build(tag, flags) {
 // --- the scenarios ------------------------------------------------------------
 // ParamID order: Recording, Tape Noise, Dropouts, Deck, Standard, Head Clog,
 // Sync AGC, Mix. Options by element index (Video8 0, Hi8 1; PAL 0, NTSC 1).
+// A frame is a host time, or { t, set } to change controls from that frame on.
 
 /** A small seeded generator for the pictures, so a scenario is the same every run. */
 function prng(seed) {
@@ -156,7 +159,19 @@ const ALL = [
   { name: 'the clock: a backward jump (Restart), an over-long gap, a stall', W: 320, H: 180, kind: 'scene',
     p: withP({ DROPOUTS: 0.6 }), t: [0, 0.1, 0.2, 0.0, 0.05, 2.0, 2.4, 2.4, 3.1] },
   { name: 'black, the defaults, NTSC', W: 7, H: 3, kind: 'black', p: withP({ STANDARD: 1 }), t: [0] },
-].map((s) => ({ ...s, p: s.p.map(Math.fround) }));
+  // Resolume draws an instant 2+ times: a repeat shows the deck's last picture
+  // (the intake given then moves on, and must not be read); Mix changes only
+  // the display; Tape Noise at the same instant is a new picture; 0.2 ms is a
+  // repeat; past 8 repeats in a row the clock has stopped and every draw runs.
+  { name: 'repeat draws: an instant drawn again, a 0.2 ms step, Mix and Tape Noise at a repeat, a stopped clock', W: 320, H: 180, kind: 'scene',
+    p: withP({ DROPOUTS: 0.6 }),
+    t: [0, 0, 0.04, 0.0402, { t: 0.0402, set: { MIX: 0.3 } }, { t: 0.0402, set: { TAPE_NOISE: 0.9 } }, 0.0402,
+      0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.12] },
+].map((s) => ({
+  ...s,
+  p: s.p.map(Math.fround),
+  t: s.t.map((x) => (typeof x === 'number' ? { t: x } : x)),
+}));
 const SCENARIOS = quick ? [ALL[0], ALL[2], ALL[8]].map((s) => ({ ...s, t: s.t.slice(0, 3) })) : ALL;
 
 // --- the port, run ------------------------------------------------------------
@@ -189,15 +204,22 @@ let frameId = 0;
 const splits = [1, 7, 3];
 const engines = [new engineJs.Engine(), new engineJs.Engine(), new engineJs.Engine()];
 let splitDiffers = 0;
+let redraws = 0;
 for (const sc of SCENARIOS) {
   const inst = new model.Instance();
   const lines = [];
   input.push(`SCENARIO ${sc.W} ${sc.H} ${sc.p.map((v) => v.toPrecision(9)).join(' ')} ${sc.t.length}`);
   let lastP = 0;
   let lastN = 0;
-  sc.t.forEach((t, f) => {
+  let lastDone = null;
+  const params = [...sc.p];
+  sc.t.forEach(({ t, set }, f) => {
+    if (set) {
+      for (const [k, v] of Object.entries(set)) params[model.PT[k]] = Math.fround(v);
+      input.push(`PARAMS ${params.map((v) => v.toPrecision(9)).join(' ')}`);
+    }
     inst.setTime(Number(t.toPrecision(17)));
-    const fr = inst.beginFrame(sc.p, sc.W, sc.H);
+    const fr = inst.beginFrame(params, sc.W, sc.H);
     const { P, N, settings: s } = fr;
     const pix = picture(sc.kind, P, N, f);
     const inPath = join(dir, `in-${frameId}.f32`);
@@ -205,9 +227,12 @@ for (const sc of SCENARIOS) {
     writeFileSync(inPath, Buffer.from(pix.buffer));
     input.push(`${t.toPrecision(17)} ${inPath} ${outPath}`);
     frameId += 1;
+    if (fr.redraw) redraws += 1;
 
     const split = splits[f % splits.length];
-    const done = runPort(engines, pix, P, N, s, split);
+    // A repeat shows the deck's last picture: the engine does not run.
+    const done = fr.redraw ? lastDone : runPort(engines, pix, P, N, s, split);
+    lastDone = done;
     if (f === 0) {
       // The same frame in a different split must be the same picture, float for float.
       const other = runPort([new engineJs.Engine()], pix, P, N, s, split === 1 ? 5 : 1);
@@ -222,6 +247,7 @@ for (const sc of SCENARIOS) {
     lastP = P;
     lastN = N;
     for (const pass of plan) {
+      if (fr.redraw && pass.name === 'intake') continue;
       ev.push(`PASS ${pass.name} -> ${pass.target} textures${pass.textures.map((x) => ` ${x}`).join('')}`);
       const u = [];
       for (const [k, v] of Object.entries(pass.ints)) u.push(`I ${k} ${v}`);
@@ -239,7 +265,7 @@ for (const sc of SCENARIOS) {
       settings: `SETTINGS ${s.standard} ${s.recording} ${s.deck} ${s.noise ? 1 : 0} ${bitsOf.d(s.cnrDb)} ${bitsOf.d(s.clogMetres)} ${bitsOf.d(s.dropoutsPerFrame)} ${s.syncAgc ? 1 : 0}`,
       monitor: `MONITOR ${bitsOf.d(done.depth)} ${bitsOf.d(done.gain)} ${bitsOf.d(done.porch)} ${bitsOf.d(engines[0].delay)}`,
       events: ev,
-      upload: done.lines,
+      upload: fr.redraw ? null : done.lines,
     });
   });
   port.push({ sc, frames: lines });
@@ -425,6 +451,12 @@ function compare(stdout, verbose, gaussPath) {
         }
         say(`FAIL  ${sc.name}, frame ${f.f}:\n        plugin: ${got.slice(0, 120)}\n        port  : ${w.slice(0, 120)}`);
       }
+      if (f.upload === null) {
+        // A repeat the port shows again: the plugin must have uploaded nothing.
+        if (existsSync(f.outPath)) say(`FAIL  ${sc.name}, frame ${f.f}: the plugin uploaded a new picture on a repeat the port shows again`);
+        continue;
+      }
+      if (!existsSync(f.outPath)) { say(`FAIL  ${sc.name}, frame ${f.f}: the plugin uploaded nothing; the port ran the engine`); continue; }
       const ref = new Float32Array(readFileSync(f.outPath).buffer.slice(0));
       const refBits = new Uint32Array(ref.buffer);
       const jsBits = new Uint32Array(f.upload.buffer);
@@ -495,7 +527,7 @@ if (strict.problems) {
   console.log(`${strict.problems} difference(s) between the port and the plugin's C++ as written (-ffp-contract=off); the largest uploaded difference ${strict.worst.toExponential(3)}`);
   process.exit(1);
 }
-console.log(`ok    ${SCENARIOS.length} scenarios, ${strict.frames} frames: the clock, the video frame, the settings, the sync depth, gain and porch, every buffer, the read-back, both passes' textures and uniforms, and ${strict.floats} uploaded floats, all bit-identical to the plugin's own ProcessOpenGL and Engine compiled with -ffp-contract=off (the deck's delay, a double, in ulps above)`);
+console.log(`ok    ${SCENARIOS.length} scenarios, ${strict.frames} frames (${redraws} of them repeat draws of an instant, shown again with nothing read back, run or uploaded): the clock, the video frame, the settings, the sync depth, gain and porch, every buffer, the read-back, both passes' textures and uniforms, and ${strict.floats} uploaded floats, all bit-identical to the plugin's own ProcessOpenGL and Engine compiled with -ffp-contract=off (the deck's delay, a double, in ulps above)`);
 
 // The same C++ as the arm64 slice is built: -O3 and clang's default
 // -ffp-contract=on, which fuses a * b + c into one rounding. JavaScript never

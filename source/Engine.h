@@ -112,6 +112,13 @@ public:
 	/// Bytes the engine holds between frames (filter designs only).
 	size_t StateBytes() const;
 
+	/// Frames processed since construction (lbtest --instant counts the
+	/// draws of an instant that ran the engine).
+	long ProcessCallsForTest() const
+	{
+		return processCalls;
+	}
+
 private:
 	struct Chain
 	{
@@ -160,6 +167,7 @@ private:
 	double lastDepth = 0.0, lastGain = 1.0, lastPorch = 0.0;
 	std::vector< LineResult > results;
 	std::vector< float > lumaOut;
+	long processCalls = 0;
 };
 
 /// The warm-up and the tail each line is processed with, us.

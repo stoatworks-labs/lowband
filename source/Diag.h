@@ -33,7 +33,12 @@
 namespace lowband::diag
 {
 
-/// Open the log file and record the plugin build, once per process.
+/// Open the log file now and record the plugin build, once per process.
+/// Nothing needs to: the first line opens it, and the folder is made then,
+/// with mkdir(2). NOT from a constructor -- Arena 7.29 deinitialises one
+/// plugin on another thread while it instantiates the next, and a slow
+/// constructor loses the SDK's prototype mid-instantiateGL. The plugin's
+/// first line is InitGL's.
 void init();
 
 void info( const std::string& message );

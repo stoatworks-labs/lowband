@@ -35,6 +35,15 @@
 	double (clamp's Clock), and the only thing that reads it is the video
 	frame (25 or 29.97 Hz) that seeds the noise and the dropouts. Nothing is
 	carried from one frame to the next, so a resize has nothing to lose.
+
+	One thing is carried from one DRAW to the next: the deck's last picture.
+	Resolume draws each instant two or more times (the output, the preview,
+	thumbnails) with the same host time, and the deck's picture is a
+	function of the instant's field, the controls and the clip's frame, so a
+	repeat of the instant (Clock.h) with the same controls and the same host
+	size shows that picture again and runs only the display pass. The
+	intake, its read-back, the engine and the upload -- nearly all of the
+	plugin's cost -- happen once an instant (`lbtest --instant`).
 */
 class Lowband : public CFFGLPlugin
 {
@@ -66,6 +75,22 @@ public:
 	void SetClockScaleForTest( double scale )
 	{
 		clock.SetScaleForTest( scale );
+	}
+	/// lbtest --clock leaves the unit to the vote and plays the wall clock
+	/// the vote measures against: this is its reading at the next draw.
+	void SetWallClockForTest( double seconds )
+	{
+		clock.SetWallForTest( seconds );
+	}
+	/// The unit the clock settled on: 0 undecided, 1 seconds, 0.001 ms.
+	double ClockScaleForTest() const
+	{
+		return clock.ClockScale();
+	}
+	/// The clock's seconds at the last draw.
+	double LastSecondsForTest() const
+	{
+		return clock.Now();
 	}
 	/// Negative-control hooks, a bitmask of `model::Perturb`.
 	void SetPerturbForTest( int bits )
@@ -145,6 +170,10 @@ private:
 	lowband::PassBuffer intake;///< P x N, RGBA32F: the host frame on the standard's raster
 	GLuint linesTexture = 0;   ///< P x N, RGBA32F: the deck's picture, uploaded
 	int linesW = 0, linesH = 0;
+	/// The deck's picture in linesTexture is lastSettings' of a host frame
+	/// of linesHostW x linesHostH: what a repeat draw may show again.
+	bool linesValid = false;
+	int linesHostW = 0, linesHostH = 0;
 
 	std::vector< float > intakeData;
 	std::vector< float > linesData;

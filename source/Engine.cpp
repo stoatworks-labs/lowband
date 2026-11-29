@@ -463,6 +463,7 @@ void Engine::chromaBatch( const float* in, int row0, int lines, int pixels, floa
 //---------------------------------------------------------------------------
 void Engine::Process( const float* in, int lines, int pixels, const EngineSettings& s, float* out, int threads )
 {
+	++processCalls;
 	configure( s );
 	const model::Standard& st = model::StandardOf( s.standard );
 

@@ -49,16 +49,32 @@
 #                   --threads       any worker count, the same picture
 #                   --resize        the state survives a resize
 #                   --alpha         alpha 1 at Mix 1
+#                   --glstate       the host's GL state (framebuffers,
+#                                   viewport, clear colour, blend, program,
+#                                   vertex array, units, pixel store) comes
+#                                   back as it was, and none of it reaches
+#                                   the picture
+#                   --instant       an instant drawn three times is one: the
+#                                   same picture, the engine run once
 #                   --negative      every physics check FAILS on a perturbed model
 #                 and again on Apple's SOFTWARE renderer (CI's), which is not
 #                 bit-repeatable (LBTEST_RENDERER=software).
+#   host          what Resolume does that a harness does not: the constructor
+#                 takes microseconds and touches no disk (--construct, Arena
+#                 instantiates on one thread while it deinitialises on
+#                 another), and the clock as Resolume hands it over, in
+#                 milliseconds with every instant drawn three times (--clock).
 #   pipe          the fleet's frame contract, plus what a closed stdout (exit
 #                 1, not SIGPIPE's 141), an unknown cue, a stepped option, a
-#                 stepped boolean and a ramped slider do.
+#                 stepped boolean and a ramped slider do, and every frame
+#                 drawn three times at its host time (--repeat 3) being the
+#                 same stream, byte for byte.
 #   sweep         does every control change the picture (the mean of 60
 #                 frames). A GLSL uniform whose name does not match the C++
 #                 is ignored without a word.
-#   bench         the render cost and the state held, for the record.
+#   bench         the render cost and the state held, for the record: once a
+#                 frame, and with each frame drawn three times as Resolume
+#                 draws an instant.
 #   registration  does the bundle contain a plugin at all -- a file-scope
 #                 CFFGLPluginInfo nothing names, which a linker may drop while
 #                 still producing a bundle that loads and exports plugMain.
@@ -176,7 +192,7 @@ rm -rf "$dir"
 
 for size in 320x180 960x540 1280x720; do
 	step "physics at $size"
-	for check in carrier matched gain emphasis clamp threshold streak wallace registration intake display dropout threads resize alpha negative; do
+	for check in carrier matched gain emphasis clamp threshold streak wallace registration intake display dropout threads resize alpha glstate instant negative; do
 		if out=$("$LBTEST" --$check --size $size 2>&1); then
 			pass "lbtest --$check: $( printf '%s\n' "$out" | grep -v '^$' | tail -1 )"
 		else
@@ -191,7 +207,7 @@ done
 # resize check failed CI by one ulp), so a check that asserts exactness on this
 # Mac's GPU is found here before CI finds it.
 step "physics at 320x180 on the software renderer (CI's)"
-for check in carrier matched gain emphasis clamp threshold streak wallace registration intake display dropout threads resize alpha negative; do
+for check in carrier matched gain emphasis clamp threshold streak wallace registration intake display dropout threads resize alpha glstate instant negative; do
 	if out=$(LBTEST_RENDERER=software "$LBTEST" --$check --size 320x180 2>&1); then
 		pass "lbtest --$check (software): $( printf '%s\n' "$out" | grep -v '^$' | tail -1 )"
 	else
@@ -207,6 +223,21 @@ else
 	fail "lbtest --names --model"
 	printf '%s\n' "$out" | sed 's/^/      /'
 fi
+
+#---------------------------------------------------------------------------
+# What Resolume does that a harness does not. --construct runs alone and first:
+# it times the FIRST constructor in the process, which nothing else here has
+# run yet.
+#---------------------------------------------------------------------------
+step "host"
+for check in construct clock; do
+	if out=$("$LBTEST" --$check 2>&1); then
+		pass "lbtest --$check: $( printf '%s\n' "$out" | grep -v '^$' | tail -1 )"
+	else
+		fail "lbtest --$check"
+		printf '%s\n' "$out" | sed 's/^/      /'
+	fi
+done
 
 #---------------------------------------------------------------------------
 # --pipe, in the fleet's frame format. Two and a half frames in must be exactly
@@ -299,6 +330,21 @@ then
 else
 	fail "a slider cue did not ramp"
 fi
+# Resolume draws each instant two or more times (output, preview, thumbnails)
+# at the same host time. Thirty host frames at 60 fps (thirteen video frames
+# of tape) with noise, dropouts and a clogged head, each drawn three times,
+# must be the stream drawn once, byte for byte: a repeat moves nothing, and
+# shows the deck's own picture of the instant. (lbtest --instant is the check
+# that the engine ran once; 0.1.0 also passes this one, at three times the
+# cost.)
+python3 -c "import sys; sys.stdout.buffer.write(bytes([180,120,90,255]) * ($W * $H * 30))" > "$raw"
+"$LBTEST" --pipe --size ${W}x${H} --set Dropouts=0.6 --set "Head Clog=0.7" < "$raw" > "$out.a" 2>/dev/null
+"$LBTEST" --pipe --size ${W}x${H} --set Dropouts=0.6 --set "Head Clog=0.7" --repeat 3 < "$raw" > "$out.b" 2>/dev/null
+if [ -s "$out.a" ] && [ "$( wc -c < "$out.a" )" -eq $(( frame * 30 )) ] && cmp -s "$out.a" "$out.b"; then
+	pass "30 frames each drawn three times at their host time are the stream drawn once, byte for byte"
+else
+	fail "drawing each frame three times changed the stream -- run: $LBTEST --instant"
+fi
 rm -f "$out.a" "$out.b"
 rm -f "$raw" "$cues" "$out"
 
@@ -312,6 +358,8 @@ fi
 
 step "bench (for the record)"
 "$LBTEST" --bench --frames 60 2>&1 | sed -n '3,6p' | sed 's/^/   /'
+printf '   each frame drawn three times at its host time (Resolume), ms per instant:\n'
+"$LBTEST" --bench --frames 60 --repeat 3 2>&1 | sed -n '5,7p' | sed 's/^/   /'
 
 BUNDLE="$BUILD/Lowband.bundle"
 BIN="$BUNDLE/Contents/MacOS/Lowband"
@@ -375,6 +423,22 @@ if [ "$(uname)" = "Darwin" ] && [ -d "$BUNDLE" ]; then
 	else
 		printf '   skipped: oxbow not built at %s\n' "$OXBOW"
 	fi
+fi
+
+# ---------------------------------------------------------------------------
+# Arena presets: the XML compiled into the plugin (presets/arena/**.xml) must be
+# what presets/arena.json says, built by the fleet kit in
+# stoatworks-backend/resolume-presets. The kit lives outside this repo, so a
+# machine without the backend checkout skips the check.
+# ---------------------------------------------------------------------------
+step "Arena presets"
+KIT="${ARENA_PRESETS_KIT:-$HOME/Projects/infrastructure/stoatworks-backend/resolume-presets/arena_presets.py}"
+if [[ ! -f "$KIT" ]]; then
+	printf '   skipped: no kit at %s -- presets/arena/**.xml is UNCHECKED\n' "$KIT"
+elif python3 "$KIT" build . --check >/dev/null 2>&1; then
+	pass "presets/arena/**.xml agrees with presets/arena.json"
+else
+	fail "presets/arena/**.xml is stale: run $KIT build ."
 fi
 
 printf '\n'

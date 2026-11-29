@@ -1,7 +1,10 @@
 #include "Lowband.h"
 
+#include "ArenaPresets.h"
+
 #include "Controls.h"
 #include "Diag.h"
+#include "GLState.h"
 #include "Model.h"
 #include "Shaders.h"
 
@@ -110,9 +113,32 @@ int defaultThreads()
 	const unsigned hc = std::thread::hardware_concurrency();
 	return std::clamp( static_cast< int >( hc ) - 1, 1, 8 );
 }
+
+/// Two frames of settings make the same deck's picture of the same clip
+/// frame: every field the engine reads, the video frame and the test hooks
+/// included.
+bool sameDeck( const EngineSettings& a, const EngineSettings& b )
+{
+	return a.standard == b.standard && a.recording == b.recording && a.deck == b.deck && a.noise == b.noise && a.cnrDb == b.cnrDb
+	       && a.clogMetres == b.clogMetres && a.dropoutsPerFrame == b.dropoutsPerFrame && a.syncAgc == b.syncAgc
+	       && a.videoFrame == b.videoFrame && a.perturb == b.perturb && a.forceDropout == b.forceDropout && a.forced.line == b.forced.line
+	       && a.forced.us0 == b.forced.us0 && a.forced.us1 == b.forced.us1;
+}
 } // namespace
 
 //---------------------------------------------------------------------------
+namespace
+{
+// The preset installer logs once, from the first constructor in Resolume, which
+// can come before InitGL has opened the log: open it here (idempotent, and
+// mkdir(2) rather than a shell) rather than lose the line.
+void presetLog( const std::string& message )
+{
+	lowband::diag::init();
+	lowband::diag::info( message );
+}
+} // namespace
+
 Lowband::Lowband()
 {
 	SetMinInputs( 1 );
@@ -174,13 +200,22 @@ Lowband::Lowband()
 	for( FFUInt32 i = PT_ABOUT_FIRST; i < PT_COUNT; ++i )
 		SetParamGroup( i, "About" );
 
+	//No diag::init() here: the log opens on its first line, InitGL's. A
+	//constructor must take microseconds and touch no disk (Diag.h).
 	FFGLLog::LogToHost( "Created Lowband effect" );
-	diag::init();
+
+	// Resolume's own preset menu: write the bundled presets into its preset
+	// folder before Arena reads it. Once per process; nothing outside Resolume.
+	stoatworks::arena_presets::installBundled( &presetLog );
 }
 
 //---------------------------------------------------------------------------
 FFResult Lowband::InitGL( const FFGLViewportStruct* vp )
 {
+	//Compiling and the quad's buffers bind a program, a vertex array and an
+	//array buffer, and every ffglex scope leaves 0 behind: put back the host's.
+	HostGLState glState;
+
 	diag::info( std::string( "GL vendor=" ) + glStringOrUnknown( GL_VENDOR ) + " renderer=" + glStringOrUnknown( GL_RENDERER )
 	            + " version=" + glStringOrUnknown( GL_VERSION ) );
 
@@ -235,8 +270,13 @@ FFResult Lowband::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	if( picture.Width == 0 || picture.Height == 0 )
 		return FF_FAIL;
 
-	//The host's viewport, before anything of ours changes it:
-	//ScopedFBOBinding restores the framebuffer binding and only that.
+	//Everything of the host's GL state the passes change comes back as it
+	//was, by whichever return, and none of the host's blend, scissor, depth,
+	//cull, colour mask or pixel-store state reaches the passes (GLState.h).
+	HostGLState glState;
+
+	//The host's viewport, before anything of ours changes it, for the
+	//display pass (the guard puts it back on the way out as well).
 	GLint hostViewport[ 4 ] = { 0, 0, 0, 0 };
 	glGetIntegerv( GL_VIEWPORT, hostViewport );
 
@@ -275,6 +315,15 @@ FFResult Lowband::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 		clock.Reset();
 	clock.Update( hostTimeSeen ? hostTime : -1.0 );
 	s.videoFrame = static_cast< int64_t >( std::floor( clock.Now() * standard.FrameRate() ) );
+
+	//A repeat draw of this instant (Clock.h) with nothing changed that
+	//makes the deck's picture -- not a control, not the host's size, not a
+	//test hook -- shows the deck's last picture again: no intake, no
+	//read-back, no engine, no upload; only the display pass, which reads the
+	//clip and Mix afresh. Resolume draws each instant two or more times (the
+	//output, the preview, thumbnails), and the engine is most of the cost.
+	const bool redraw = clock.Repeated() && linesValid && W == linesHostW && H == linesHostH && linesW == P && linesH == N
+	                    && sameDeck( s, lastSettings ) && !( perturb & model::kPerturbEveryDraw );
 	lastSettings = s;
 
 	//---------------------------------------------------------------------
@@ -306,38 +355,47 @@ FFResult Lowband::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	//---------------------------------------------------------------------
 	// Intake: the host frame onto the standard's raster, and back to the CPU.
 	//---------------------------------------------------------------------
+	if( !redraw )
 	{
-		glBindFramebuffer( GL_FRAMEBUFFER, intake.GetGLID() );
-		intake.ResizeViewPort();
-		ScopedShaderBinding shader( intakeShader.GetGLID() );
-		bindTextures( { picture.Handle } );
-		glUniform1i( loc( intakeShader, "Source" ), 0 );
-		glUniform1i( loc( intakeShader, "HostW" ), W );
-		glUniform1i( loc( intakeShader, "HostH" ), H );
-		glUniform1i( loc( intakeShader, "Pixels" ), P );
-		glUniform1i( loc( intakeShader, "Lines" ), N );
-		quad.Draw();
-		unbindTextures( 1 );
-	}
-	intakeData.resize( static_cast< size_t >( P ) * N * 4 );
-	linesData.resize( intakeData.size() );
-	{
-		ClientTransfer transfer;
-		glBindFramebuffer( GL_FRAMEBUFFER, intake.GetGLID() );
-		glReadPixels( 0, 0, P, N, GL_RGBA, GL_FLOAT, intakeData.data() );
-	}
+		//Until the upload below has happened, the lines texture holds no
+		//picture a repeat could show.
+		linesValid = false;
+		{
+			glBindFramebuffer( GL_FRAMEBUFFER, intake.GetGLID() );
+			intake.ResizeViewPort();
+			ScopedShaderBinding shader( intakeShader.GetGLID() );
+			bindTextures( { picture.Handle } );
+			glUniform1i( loc( intakeShader, "Source" ), 0 );
+			glUniform1i( loc( intakeShader, "HostW" ), W );
+			glUniform1i( loc( intakeShader, "HostH" ), H );
+			glUniform1i( loc( intakeShader, "Pixels" ), P );
+			glUniform1i( loc( intakeShader, "Lines" ), N );
+			quad.Draw();
+			unbindTextures( 1 );
+		}
+		intakeData.resize( static_cast< size_t >( P ) * N * 4 );
+		linesData.resize( intakeData.size() );
+		{
+			ClientTransfer transfer;
+			glBindFramebuffer( GL_FRAMEBUFFER, intake.GetGLID() );
+			glReadPixels( 0, 0, P, N, GL_RGBA, GL_FLOAT, intakeData.data() );
+		}
 
-	//---------------------------------------------------------------------
-	// The tape and the deck, on the CPU.
-	//---------------------------------------------------------------------
-	const int threads = threadsForTest > 0 ? threadsForTest : defaultThreads();
-	engine.Process( intakeData.data(), N, P, s, linesData.data(), threads );
+		//---------------------------------------------------------------------
+		// The tape and the deck, on the CPU.
+		//---------------------------------------------------------------------
+		const int threads = threadsForTest > 0 ? threadsForTest : defaultThreads();
+		engine.Process( intakeData.data(), N, P, s, linesData.data(), threads );
 
-	{
-		ClientTransfer transfer;
-		glBindTexture( GL_TEXTURE_2D, linesTexture );
-		glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, P, N, GL_RGBA, GL_FLOAT, linesData.data() );
-		glBindTexture( GL_TEXTURE_2D, 0 );
+		{
+			ClientTransfer transfer;
+			glBindTexture( GL_TEXTURE_2D, linesTexture );
+			glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, P, N, GL_RGBA, GL_FLOAT, linesData.data() );
+			glBindTexture( GL_TEXTURE_2D, 0 );
+		}
+		linesValid = true;
+		linesHostW = W;
+		linesHostH = H;
 	}
 
 	//---------------------------------------------------------------------
@@ -365,6 +423,7 @@ FFResult Lowband::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 //---------------------------------------------------------------------------
 FFResult Lowband::DeInitGL()
 {
+	HostGLState glState;
 	intakeShader.FreeGLResources();
 	displayShader.FreeGLResources();
 	quad.Release();
@@ -375,6 +434,7 @@ FFResult Lowband::DeInitGL()
 		linesTexture = 0;
 	}
 	linesW = linesH = 0;
+	linesValid = false;
 	return FF_SUCCESS;
 }
 

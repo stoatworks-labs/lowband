@@ -14,9 +14,12 @@
 // stdin, one scenario per block:
 //   SCENARIO W H p0 .. p7 n
 //   then n lines:  t intake-path upload-path
+//   each optionally after a line  PARAMS p0 .. p7
 // (the eight parameter floats in ParamID order, then per frame the host time,
 // the P x N x 4 float intake to read back, and where to write the P x N x 4
-// float upload). stdout: the declarations, the designs, then per frame the
+// float upload; PARAMS sets the floats from that frame on). A frame that
+// uploads nothing (a repeat draw showing the deck's last picture) writes no
+// upload file. stdout: the declarations, the designs, then per frame the
 // record check_port.mjs compares with the port.
 
 #include "Engine.h"
@@ -263,6 +266,16 @@ private:
 	int width = 0, height = 0;
 };
 
+/// GLState.h's guard: it saves and puts back host state (blend, scissor,
+/// bindings, pixel store) that the recorder does not model and the page does
+/// not need, so here it does nothing.
+class HostGLState
+{
+public:
+	HostGLState() {}
+	~HostGLState() {}
+};
+
 namespace diag
 {
 inline void error( const std::string& ) {}
@@ -303,6 +316,16 @@ inline const char* defaultText()
 	return "about";
 }
 } // namespace stoatworks::about
+
+// The constructor ends by installing Resolume's bundled presets (source/
+// ArenaPresets.cpp, which writes nothing outside Resolume) and logging through
+// presetLog, a helper just above it in Lowband.cpp that isn't pasted: neither
+// touches the state this reference records.
+namespace stoatworks::arena_presets
+{
+inline void installBundled( void ( * )( const std::string& ) ) {}
+} // namespace stoatworks::arena_presets
+static void presetLog( const std::string& ) {}
 
 //---------------------------------------------------------------------------
 // The plugin class, as far as ProcessOpenGL and the constructor reach. The
@@ -366,6 +389,8 @@ public:
 	lowband::PassBuffer intake{ 10, "intake" };
 	GLuint linesTexture = 0;
 	int linesW = 0, linesH = 0;
+	bool linesValid = false;
+	int linesHostW = 0, linesHostH = 0;
 
 	std::vector< float > intakeData;
 	std::vector< float > linesData;
@@ -522,9 +547,19 @@ int main( int argc, char** argv )
 		ProcessOpenGLStruct process{ 1, inputs, 0 };
 		for( int f = 0; f < n; ++f )
 		{
-			double t;
+			std::string token;
+			std::cin >> token;
+			if( token == "PARAMS" )
+			{
+				for( int i = 0; i < 8; ++i )
+					std::cin >> plugin.params[ i ];
+				std::cin >> token;
+			}
+			std::istringstream timeText( token );
+			double t = 0.0;
+			timeText >> t;
 			std::string inPath;
-			std::cin >> t >> inPath >> rec::uploadPath;
+			std::cin >> inPath >> rec::uploadPath;
 			rec::intake = readFloats( inPath );
 			//lbtest's renderAt: the unit declared, then Lowband::SetTime.
 			plugin.clock.SetScaleForTest( 1.0 );

@@ -11,7 +11,19 @@
 		lbtest --list                   every parameter, its kind and default
 		(the checks: see usage())
 		lbtest --negative               every check can FAIL
+		lbtest --glstate                the host's GL state comes back as it
+		                                was handed over, and none of it
+		                                reaches the picture
+		lbtest --instant                an instant drawn three times is one:
+		                                the same picture, the engine run once
+		lbtest --clock                  the host clock as Resolume hands it
+		                                over (milliseconds, each instant drawn
+		                                three times): a repeat moves nothing,
+		                                the unit settles, no step is taken
+		                                across the two clocks
 		lbtest --names --model          the checks that need no GL
+		lbtest --construct              the first constructor takes
+		                                microseconds and touches no disk
 		lbtest --bench                  the render cost
 		lbtest --dump-shaders DIR       the exact GLSL the plugin compiles
 		lbtest --pipe                   raw frames in, raw frames out
@@ -22,6 +34,7 @@
 */
 
 #include "Controls.h"
+#include "Diag.h"
 #include "Dsp.h"
 #include "Engine.h"
 #include "Lowband.h"
@@ -41,12 +54,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -398,6 +414,7 @@ struct Session
 	int height = 0;
 	double fps = 60.0;
 	bool floatOutput = true;
+	int repeat = 1;///< draws per instant at the same host time (Resolume's output, preview, thumbnails)
 
 	GLuint sourceTexture = 0;
 	GLuint outputTexture = 0;
@@ -478,16 +495,23 @@ struct Session
 
 	/// A synthetic clock, and it has to be synthetic: frame n is clocked at
 	/// n / fps seconds, the unit declared, not inferred.
+	///
+	/// `repeat` draws of the instant, each with the same host time, as
+	/// Resolume draws one for its output, its preview and its thumbnails.
 	bool renderAt( long frame )
 	{
 		plugin.SetClockScaleForTest( 1.0 );
 		plugin.SetTime( static_cast< double >( frame ) / fps );
 
-		glBindFramebuffer( GL_FRAMEBUFFER, outputFBO );
-		glViewport( 0, 0, width, height );
-		glClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
-		glClear( GL_COLOR_BUFFER_BIT );
-		const bool ok = plugin.ProcessOpenGL( &process ) == FF_SUCCESS;
+		bool ok = true;
+		for( int draw = 0; draw < repeat && ok; ++draw )
+		{
+			glBindFramebuffer( GL_FRAMEBUFFER, outputFBO );
+			glViewport( 0, 0, width, height );
+			glClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
+			glClear( GL_COLOR_BUFFER_BIT );
+			ok = plugin.ProcessOpenGL( &process ) == FF_SUCCESS;
+		}
 		if( !ok )
 			std::fprintf( stderr, "ProcessOpenGL failed on frame %ld\n", frame );
 		return ok;
@@ -961,9 +985,13 @@ int runMatched( int W, int H, int perturb, bool quiet )
 			//above the dark clip (0.9 x 0.7 V) for l <= 0.3.
 			const double levels[] = { 0.05, 0.15, 0.25 };
 			const double tol      = rippleBound( f, st, carrierHz( f, st, 0.0 ), carrierHz( f, st, st.Wh ) ) + 1e-4;
+			//Each level at an instant of its own: a second picture at the same
+			//host time is a repeat draw of the instant, which shows the first
+			//one's deck again (Lowband.h). Quiet, so the instant changes nothing.
+			long instant = 10;
 			for( double level : levels )
 			{
-				const Deck d   = renderDeck( s, 10, flat( W, H, level ) );
+				const Deck d   = renderDeck( s, instant++, flat( W, H, level ) );
 				const double m = d.mean( d.N / 4, 3 * d.N / 4, pixelAt( 10.0 ), d.P - pixelAt( 2.0 ) );
 				failures += report( std::fabs( m - level ) <= tol, quiet, "%s %-6s on its own deck: level %.2f reads %.5f (+-%.5f, the 2f residual)", st.name, f.name, level, m, tol );
 			}
@@ -1864,6 +1892,696 @@ int runModel()
 	return failures;
 }
 
+//---------------------------------------------------------------------------
+// Pictures compared value for value: equal on this Mac's GPU; within four
+// float ulps of the value on the software renderer, which is not
+// bit-repeatable (--resize's allowance, gate's rule).
+//---------------------------------------------------------------------------
+size_t differingValues( const std::vector< float >& a, const std::vector< float >& b )
+{
+	if( a.size() != b.size() )
+		return std::max( a.size(), b.size() );
+	size_t n = 0;
+	for( size_t i = 0; i < a.size(); ++i )
+		if( std::fabs( a[ i ] - b[ i ] ) > 4.0 * 2.0 * kU * std::fabs( a[ i ] ) + 1e-30 )
+			++n;
+	return n;
+}
+
+//---------------------------------------------------------------------------
+// --glstate: the host's GL state comes back as it was handed over, and none
+// of it reaches the picture.
+//
+// A host is promised nothing about what a plugin leaves behind but what it
+// handed over, and Resolume renders the rest of the composition with it. The
+// other way round, a host's blend, scissor, depth, cull, colour mask and
+// pixel-store state must not reach the passes. Every item is set to something
+// no default is; the plugin initialises, draws a run of instants twice each
+// (the first draw of each runs the intake, the read-back, the engine and the
+// upload; the second is a repeat that shows the deck's picture again), and
+// is released, and after each call every item is read back. The run's last
+// frame must be, value for value, the frame drawn from the harness's own
+// clean state. colourunder's check, sized to this plugin's two units.
+//---------------------------------------------------------------------------
+GLuint hostProgram()
+{
+	const char* vs = "#version 410 core\nvoid main() { gl_Position = vec4( 0.0 ); }\n";
+	const char* fs = "#version 410 core\nout vec4 c;\nvoid main() { c = vec4( 1.0 ); }\n";
+	const GLuint v = glCreateShader( GL_VERTEX_SHADER ), f = glCreateShader( GL_FRAGMENT_SHADER );
+	glShaderSource( v, 1, &vs, nullptr );
+	glShaderSource( f, 1, &fs, nullptr );
+	glCompileShader( v );
+	glCompileShader( f );
+	const GLuint p = glCreateProgram();
+	glAttachShader( p, v );
+	glAttachShader( p, f );
+	glLinkProgram( p );
+	glDeleteShader( v );
+	glDeleteShader( f );
+	return p;
+}
+
+struct HostState
+{
+	GLuint program = 0, vao = 0, arrayBuffer = 0, pack = 0, unpack = 0, readFbo = 0;
+	GLuint tex[ 3 ] = {};
+	int w = 0, h = 0;
+
+	void Create( int width, int height )
+	{
+		w       = width;
+		h       = height;
+		program = hostProgram();
+		glGenVertexArrays( 1, &vao );
+		glGenBuffers( 1, &arrayBuffer );
+		glGenBuffers( 1, &pack );
+		glGenBuffers( 1, &unpack );
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, pack );
+		glBufferData( GL_PIXEL_PACK_BUFFER, 64, nullptr, GL_STREAM_READ );
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+		glBindBuffer( GL_PIXEL_UNPACK_BUFFER, unpack );
+		glBufferData( GL_PIXEL_UNPACK_BUFFER, 64, nullptr, GL_STREAM_DRAW );
+		glBindBuffer( GL_PIXEL_UNPACK_BUFFER, 0 );
+		glGenTextures( 3, tex );
+		for( GLuint t : tex )
+		{
+			glBindTexture( GL_TEXTURE_2D, t );
+			glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr );
+		}
+		glBindTexture( GL_TEXTURE_2D, 0 );
+		glGenFramebuffers( 1, &readFbo );
+		glBindFramebuffer( GL_FRAMEBUFFER, readFbo );
+		glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[ 0 ], 0 );
+		glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	}
+
+	/// Everything set to something no default is. The draw framebuffer is
+	/// the host's output, as Resolume binds it; the viewport is the output.
+	void Dirty( GLuint outputFbo, bool unpackBound ) const
+	{
+		glBindFramebuffer( GL_DRAW_FRAMEBUFFER, outputFbo );
+		glBindFramebuffer( GL_READ_FRAMEBUFFER, readFbo );
+		glViewport( 0, 0, w, h );
+		glClearColor( 0.1f, 0.2f, 0.3f, 0.4f );
+		glColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE );
+		glEnable( GL_BLEND );
+		glBlendFuncSeparate( GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ZERO );
+		glEnable( GL_SCISSOR_TEST );
+		glScissor( w / 4, h / 4, w / 2, h / 2 );
+		glEnable( GL_DEPTH_TEST );
+		glEnable( GL_CULL_FACE );
+		glCullFace( GL_FRONT_AND_BACK );
+		glUseProgram( program );
+		glBindVertexArray( vao );
+		glBindBuffer( GL_ARRAY_BUFFER, arrayBuffer );
+		for( int unit = 0; unit < 3; ++unit )
+		{
+			glActiveTexture( static_cast< GLenum >( GL_TEXTURE0 + unit ) );
+			glBindTexture( GL_TEXTURE_2D, tex[ unit ] );
+		}
+		glActiveTexture( GL_TEXTURE3 );
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, pack );
+		glBindBuffer( GL_PIXEL_UNPACK_BUFFER, unpackBound ? unpack : 0 );
+		glPixelStorei( GL_PACK_ALIGNMENT, 2 );
+		glPixelStorei( GL_UNPACK_ALIGNMENT, 8 );
+		glPixelStorei( GL_PACK_ROW_LENGTH, 7 );
+		glPixelStorei( GL_UNPACK_ROW_LENGTH, 5 );
+		glPixelStorei( GL_UNPACK_SKIP_ROWS, 1 );
+	}
+
+	/// How many of the items are not what Dirty() set, by name.
+	int Wrong( GLuint outputFbo, std::string& which, bool unpackBound ) const
+	{
+		int wrong = 0;
+		auto want = [ & ]( bool ok, const char* name ) {
+			if( ok )
+				return;
+			++wrong;
+			which += which.empty() ? name : std::string( ", " ) + name;
+		};
+		GLint i[ 4 ]     = {};
+		GLfloat c[ 4 ]   = {};
+		GLboolean m[ 4 ] = {};
+		glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, i );
+		want( i[ 0 ] == static_cast< GLint >( outputFbo ), "draw framebuffer" );
+		glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, i );
+		want( i[ 0 ] == static_cast< GLint >( readFbo ), "read framebuffer" );
+		glGetIntegerv( GL_VIEWPORT, i );
+		want( i[ 0 ] == 0 && i[ 1 ] == 0 && i[ 2 ] == w && i[ 3 ] == h, "viewport" );
+		glGetFloatv( GL_COLOR_CLEAR_VALUE, c );
+		want( c[ 0 ] == 0.1f && c[ 1 ] == 0.2f && c[ 2 ] == 0.3f && c[ 3 ] == 0.4f, "clear colour" );
+		glGetBooleanv( GL_COLOR_WRITEMASK, m );
+		want( m[ 0 ] && m[ 1 ] && m[ 2 ] && !m[ 3 ], "colour mask" );
+		GLint src = 0, dst = 0, srcA = 0, dstA = 0;
+		glGetIntegerv( GL_BLEND_SRC_RGB, &src );
+		glGetIntegerv( GL_BLEND_DST_RGB, &dst );
+		glGetIntegerv( GL_BLEND_SRC_ALPHA, &srcA );
+		glGetIntegerv( GL_BLEND_DST_ALPHA, &dstA );
+		want( glIsEnabled( GL_BLEND ) && src == GL_SRC_ALPHA && dst == GL_ONE && srcA == GL_ONE && dstA == GL_ZERO, "blend" );
+		glGetIntegerv( GL_SCISSOR_BOX, i );
+		want( glIsEnabled( GL_SCISSOR_TEST ) && i[ 0 ] == w / 4 && i[ 1 ] == h / 4 && i[ 2 ] == w / 2 && i[ 3 ] == h / 2, "scissor" );
+		want( glIsEnabled( GL_DEPTH_TEST ), "depth test" );
+		want( glIsEnabled( GL_CULL_FACE ), "cull face" );
+		glGetIntegerv( GL_CURRENT_PROGRAM, i );
+		want( i[ 0 ] == static_cast< GLint >( program ), "program" );
+		glGetIntegerv( GL_VERTEX_ARRAY_BINDING, i );
+		want( i[ 0 ] == static_cast< GLint >( vao ), "vertex array" );
+		glGetIntegerv( GL_ARRAY_BUFFER_BINDING, i );
+		want( i[ 0 ] == static_cast< GLint >( arrayBuffer ), "array buffer" );
+		glGetIntegerv( GL_ACTIVE_TEXTURE, i );
+		want( i[ 0 ] == GL_TEXTURE3, "active texture unit" );
+		static const char* const kUnitNames[ 3 ] = { "texture on unit 0", "texture on unit 1", "texture on unit 2" };
+		for( int unit = 0; unit < 3; ++unit )
+		{
+			GLint t = 0;
+			glActiveTexture( static_cast< GLenum >( GL_TEXTURE0 + unit ) );
+			glGetIntegerv( GL_TEXTURE_BINDING_2D, &t );
+			want( t == static_cast< GLint >( tex[ unit ] ), kUnitNames[ unit ] );
+		}
+		glActiveTexture( GL_TEXTURE3 );
+		glGetIntegerv( GL_PIXEL_PACK_BUFFER_BINDING, i );
+		want( i[ 0 ] == static_cast< GLint >( pack ), "pixel-pack buffer" );
+		glGetIntegerv( GL_PIXEL_UNPACK_BUFFER_BINDING, i );
+		want( i[ 0 ] == static_cast< GLint >( unpackBound ? unpack : 0 ), "pixel-unpack buffer" );
+		glGetIntegerv( GL_PACK_ALIGNMENT, i );
+		want( i[ 0 ] == 2, "pack alignment" );
+		glGetIntegerv( GL_UNPACK_ALIGNMENT, i );
+		want( i[ 0 ] == 8, "unpack alignment" );
+		glGetIntegerv( GL_PACK_ROW_LENGTH, i );
+		want( i[ 0 ] == 7, "pack row length" );
+		glGetIntegerv( GL_UNPACK_ROW_LENGTH, i );
+		want( i[ 0 ] == 5, "unpack row length" );
+		glGetIntegerv( GL_UNPACK_SKIP_ROWS, i );
+		want( i[ 0 ] == 1, "unpack skip rows" );
+		return wrong;
+	}
+
+	/// Back to the defaults the rest of the harness assumes.
+	static void Clean()
+	{
+		glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+		glColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
+		glDisable( GL_BLEND );
+		glBlendFunc( GL_ONE, GL_ZERO );
+		glDisable( GL_SCISSOR_TEST );
+		glDisable( GL_DEPTH_TEST );
+		glDisable( GL_CULL_FACE );
+		glCullFace( GL_BACK );
+		glUseProgram( 0 );
+		glBindVertexArray( 0 );
+		glBindBuffer( GL_ARRAY_BUFFER, 0 );
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+		glBindBuffer( GL_PIXEL_UNPACK_BUFFER, 0 );
+		glPixelStorei( GL_PACK_ALIGNMENT, 4 );
+		glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
+		glPixelStorei( GL_PACK_ROW_LENGTH, 0 );
+		glPixelStorei( GL_UNPACK_ROW_LENGTH, 0 );
+		glPixelStorei( GL_UNPACK_SKIP_ROWS, 0 );
+		for( int unit = 3; unit >= 0; --unit )
+		{
+			glActiveTexture( static_cast< GLenum >( GL_TEXTURE0 + unit ) );
+			glBindTexture( GL_TEXTURE_2D, 0 );
+		}
+		glClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
+	}
+
+	void Destroy()
+	{
+		Clean();
+		glDeleteProgram( program );
+		glDeleteVertexArrays( 1, &vao );
+		glDeleteBuffers( 1, &arrayBuffer );
+		glDeleteBuffers( 1, &pack );
+		glDeleteBuffers( 1, &unpack );
+		glDeleteTextures( 3, tex );
+		glDeleteFramebuffers( 1, &readFbo );
+	}
+};
+
+int runGLState( int W, int H, int perturb, bool quiet )
+{
+	if( !quiet )
+		std::printf( "glstate: the host's GL state comes back as it was handed over, and none of it reaches the picture, %dx%d\n", W, H );
+	int failures          = 0;
+	constexpr int kFrames = 8;
+
+	//The picture from the harness's own clean state: the defaults (noise,
+	//dropouts, the clog), the moving card, each instant drawn once.
+	std::vector< float > clean;
+	{
+		Session s;
+		s.plugin.SetPerturbForTest( perturb );
+		if( !s.begin( W, H ) )
+			return report( false, quiet, "InitGL failed" );
+		for( long f = 0; f < kFrames; ++f )
+			s.render( f, buildCard( W, H, f ) );
+		clean = s.readAll();
+		s.end();
+	}
+
+	HostState host;
+	host.Create( W, H );
+	FFGLViewportStruct viewport = {};
+	viewport.width              = static_cast< FFUInt32 >( W );
+	viewport.height             = static_cast< FFUInt32 >( H );
+
+	//Each run a fresh instance, so its first frame allocates every buffer
+	//(and clears it) with the host's state dirty. Twice: with no pixel-unpack
+	//buffer bound, and with one, which the upload and the lines texture's
+	//allocation would read from.
+	for( const bool unpackBound : { false, true } )
+	{
+		const char* how = unpackBound ? "with a pixel-unpack buffer bound" : "no pixel-unpack buffer";
+		Session s;//its targets and its input texture; its plugin is driven by hand
+		s.width  = W;
+		s.height = H;
+		s.plugin.SetPerturbForTest( perturb );
+		s.makeTargets();
+		while( glGetError() != GL_NO_ERROR )
+		{
+		}
+
+		//InitGL with the host's state dirty: compiling and the quad's buffers bind.
+		host.Dirty( s.outputFBO, unpackBound );
+		const bool initialised = s.plugin.InitGL( &viewport ) == FF_SUCCESS;
+		std::string initWhich;
+		const int initWrong = host.Wrong( s.outputFBO, initWhich, unpackBound );
+		HostState::Clean();
+		failures += report( initialised && initWrong == 0, quiet, "%s: InitGL hands back every item as it found it (%d wrong%s%s)", how, initWrong,
+		                    initWrong ? ": " : "", initWhich.c_str() );
+
+		//Every draw with the host's state dirty, its output cleared to a
+		//colour first, so a blend or a scissor left on shows as that colour.
+		int worst = 0, errors = 0, failed = 0;
+		std::string worstWhich;
+		for( long f = 0; f < kFrames; ++f )
+		{
+			s.upload( buildCard( W, H, f ) );
+			s.plugin.SetClockScaleForTest( 1.0 );
+			s.plugin.SetTime( static_cast< double >( f ) / s.fps );
+			for( int draw = 0; draw < 2; ++draw )
+			{
+				glBindFramebuffer( GL_FRAMEBUFFER, s.outputFBO );
+				glViewport( 0, 0, W, H );
+				glClearColor( 0.25f, 0.5f, 0.75f, 1.0f );
+				glClear( GL_COLOR_BUFFER_BIT );
+				while( glGetError() != GL_NO_ERROR )
+				{
+				}
+				host.Dirty( s.outputFBO, unpackBound );
+				failed += s.plugin.ProcessOpenGL( &s.process ) != FF_SUCCESS ? 1 : 0;
+				errors += glGetError() != GL_NO_ERROR ? 1 : 0;
+				std::string which;
+				const int wrong = host.Wrong( s.outputFBO, which, unpackBound );
+				if( wrong > worst )
+				{
+					worst      = wrong;
+					worstWhich = which;
+				}
+				HostState::Clean();
+			}
+		}
+		const std::vector< float > dirty = s.readAll();
+		failures += report( worst == 0, quiet, "%s: %d instants drawn twice hand back every item as they found it (worst draw: %d wrong%s%s)", how, kFrames, worst,
+		                    worst ? ": " : "", worstWhich.c_str() );
+		failures += report( failed == 0 && errors == 0, quiet, "%s: every draw renders, no GL error (%d failed, %d with an error)", how, failed, errors );
+
+		size_t differ    = differingValues( clean, dirty );
+		double worstDiff = 0.0;
+		for( size_t i = 0; i < clean.size() && i < dirty.size(); ++i )
+			worstDiff = std::max( worstDiff, std::fabs( static_cast< double >( clean[ i ] ) - dirty[ i ] ) );
+		failures += report( differ == 0, quiet, "%s: the last frame is the clean state's, value for value (%zu of %zu differ, worst %.3g)", how, differ, clean.size(),
+		                    worstDiff );
+
+		host.Dirty( s.outputFBO, unpackBound );
+		s.plugin.DeInitGL();
+		std::string deinitWhich;
+		const int deinitWrong = host.Wrong( s.outputFBO, deinitWhich, unpackBound );
+		HostState::Clean();
+		failures += report( deinitWrong == 0, quiet, "%s: DeInitGL hands back every item as it found it (%d wrong%s%s)", how, deinitWrong, deinitWrong ? ": " : "",
+		                    deinitWhich.c_str() );
+		s.dropTargets();
+	}
+	host.Destroy();
+	return failures;
+}
+
+//---------------------------------------------------------------------------
+// --instant: an instant drawn three times is one.
+//
+// Resolume draws each instant two or more times (the output, the preview,
+// thumbnails) with SetTime repeating the same time. The deck's picture is a
+// function of the instant's field, the controls and the clip's frame, so the
+// second and third draws must show the first's picture -- and need not make
+// it again: the intake, its read-back (a stall on everything the GPU has
+// queued), the engine and the upload are nearly all of the plugin's cost.
+// At the defaults (noise, dropouts, the clog) on the moving card:
+//   - 40 instants drawn once and drawn three times: the same pictures, and
+//     the engine run 40 times either way;
+//   - Mix moved between two draws of one instant: the display follows it,
+//     and the engine does not run again (Mix is the display's alone);
+//   - a control the deck reads moved between two draws, and the host's size
+//     changed between two draws: each runs the engine again, and its picture
+//     is a fresh instance's of the same instant;
+//   - a host clock stuck at one time while the clip moves on: kMaxRepeats
+//     draws show the instant's picture again, every draw after that counts
+//     (a stopped clock), and the picture follows the clip.
+// Negative control: every draw runs the engine, as 0.1.0 did.
+//---------------------------------------------------------------------------
+int runInstant( int W, int H, int perturb, bool quiet )
+{
+	if( !quiet )
+		std::printf( "instant: an instant drawn three times is one -- the same picture, the engine run once, %dx%d\n", W, H );
+	int failures = 0;
+	auto runs    = []( Session& s ) {
+		return s.plugin.EngineForTest().ProcessCallsForTest();
+	};
+
+	{
+		constexpr long kInstants = 40;
+		Session once, thrice;
+		once.repeat   = 1;
+		thrice.repeat = 3;
+		for( Session* s : { &once, &thrice } )
+		{
+			s->plugin.SetPerturbForTest( perturb );
+			if( !s->begin( W, H ) )
+				return failures + report( false, quiet, "InitGL failed" );
+		}
+		long differ = 0;
+		for( long k = 0; k < kInstants; ++k )
+		{
+			const std::vector< unsigned char > card = buildCard( W, H, k );
+			if( !once.render( k, card ) || !thrice.render( k, card ) )
+				return failures + report( false, quiet, "render failed" );
+			differ += differingValues( once.readAll(), thrice.readAll() ) ? 1 : 0;
+		}
+		const long a = runs( once ), b = runs( thrice );
+		failures += report( differ == 0 && a == kInstants && b == kInstants, quiet,
+		                    "%ld instants drawn once and three times: %ld where the picture differs; the engine ran %ld times drawn once, %ld drawn three times (want %ld)",
+		                    kInstants, differ, a, b, kInstants );
+		once.end();
+		thrice.end();
+	}
+
+	//A fresh instance's picture of instant 0 (its first frame), after `prepare`.
+	const std::vector< unsigned char > card0 = buildCard( W, H, 0 );
+	auto fresh = [ & ]( int w, int h, const std::function< void( Session& ) >& prepare, const std::vector< unsigned char >& card ) {
+		Session r;
+		r.plugin.SetPerturbForTest( perturb );
+		prepare( r );
+		std::vector< float > out;
+		if( r.begin( w, h ) && r.render( 0, card ) )
+			out = r.readAll();
+		r.end();
+		return out;
+	};
+
+	//Mix between two draws of one instant: the display's alone.
+	{
+		Session s;
+		s.plugin.SetPerturbForTest( perturb );
+		if( !s.begin( W, H ) || !s.render( 0, card0 ) )
+			return failures + report( false, quiet, "InitGL or render failed" );
+		const long before = runs( s );
+		set( s.plugin, "Mix", 0.5f );
+		s.renderAt( 0 );
+		const long again                = runs( s ) - before;
+		const std::vector< float > want = fresh( W, H, []( Session& r ) { set( r.plugin, "Mix", 0.5f ); }, card0 );
+		const size_t differ             = differingValues( s.readAll(), want );
+		failures += report( differ == 0 && again == 0, quiet, "Mix 1 -> 0.5 between two draws of an instant: the display follows (%zu values differ from a fresh Mix 0.5), the engine ran %ld more times (want 0)",
+		                    differ, again );
+		s.end();
+	}
+
+	//A control the deck reads, then the host's size, between two draws.
+	{
+		Session s;
+		s.plugin.SetPerturbForTest( perturb );
+		if( !s.begin( W, H ) || !s.render( 0, card0 ) )
+			return failures + report( false, quiet, "InitGL or render failed" );
+		long before = runs( s );
+		set( s.plugin, "Tape Noise", 0.9f );
+		s.renderAt( 0 );
+		long again               = runs( s ) - before;
+		std::vector< float > want = fresh( W, H, []( Session& r ) { set( r.plugin, "Tape Noise", 0.9f ); }, card0 );
+		size_t differ             = differingValues( s.readAll(), want );
+		failures += report( differ == 0 && again == 1, quiet, "Tape Noise 0.6 -> 0.9 between two draws of an instant: a fresh 0.9's picture (%zu values differ), the engine ran %ld more time%s (want 1)",
+		                    differ, again, again == 1 ? "" : "s" );
+
+		const int w2 = W * 3 / 2, h2 = H * 3 / 2;
+		const std::vector< unsigned char > big = buildCard( w2, h2, 0 );
+		s.resize( w2, h2 );
+		s.upload( big );
+		before = runs( s );
+		s.renderAt( 0 );
+		again  = runs( s ) - before;
+		want   = fresh( w2, h2, []( Session& r ) { set( r.plugin, "Tape Noise", 0.9f ); }, big );
+		differ = differingValues( s.readAll(), want );
+		failures += report( differ == 0 && again == 1, quiet, "the host %dx%d -> %dx%d between two draws of an instant: a fresh %dx%d's picture (%zu values differ), the engine ran %ld more time%s (want 1)",
+		                    W, H, w2, h2, w2, h2, differ, again, again == 1 ? "" : "s" );
+		s.end();
+	}
+
+	//A host clock stuck at one time while the clip moves on.
+	{
+		constexpr int kDraws = 13;
+		const int held       = lowband::Clock::kMaxRepeats;
+		Session s;
+		s.plugin.SetPerturbForTest( perturb );
+		if( !s.begin( W, H ) )
+			return failures + report( false, quiet, "InitGL failed" );
+		std::vector< unsigned char > last;
+		for( int d = 0; d < kDraws; ++d )
+		{
+			last = buildCard( W, H, d );
+			s.render( 0, last );
+		}
+		const long ran                  = runs( s );
+		const std::vector< float > want = fresh( W, H, []( Session& ) {}, last );
+		const size_t differ             = differingValues( s.readAll(), want );
+		failures += report( differ == 0 && ran == kDraws - held, quiet,
+		                    "the host's time stuck while the clip moves, %d draws: the engine ran %ld times (want %d: the first, then every draw past %d repeats), and the last picture is the clip's last frame's (%zu values differ)",
+		                    kDraws, ran, kDraws - held, held, differ );
+		s.end();
+	}
+	return failures;
+}
+
+//---------------------------------------------------------------------------
+// --clock: the host clock as Resolume hands it over.
+//
+// Resolume sends SetTime in milliseconds and draws each instant two or more
+// times (the output, the preview, thumbnails) with the same time. The plugin
+// votes on the unit against a wall clock and runs on that wall clock until
+// the vote settles. Here the unit is NOT declared, and the wall clock the
+// vote reads is played exactly (SetWallClockForTest), so a host's cadence is
+// reproduced without sleeping: instant n at n / fps seconds of wall time from
+// the plugin's first frame (where a process's steady clock starts), each
+// repeat a millisecond after the one before.
+//
+// For every instant: every repeat must read the seconds its first draw did
+// (the video frame that seeds the noise and the dropouts follows them); the
+// unit must settle; and every instant must step the clock by the host's own
+// 1 / fps -- including the instant the unit settles on, which must not take
+// its step across the two clocks. colourunder's check, on the same Clock.
+//
+// The clock is the same at any raster, so this renders at 64x36 whatever
+// --size says.
+//---------------------------------------------------------------------------
+int runClock( int, int, int, bool quiet )
+{
+	const int W = 64, H = 36;
+	if( !quiet )
+		std::printf( "clock: the host clock as Resolume hands it over -- the unit left to the vote, each instant drawn again, %dx%d\n", W, H );
+	struct Scenario
+	{
+		const char* name;
+		double perSecond;///< host units a second: 1000 for milliseconds
+		double origin;   ///< the host clock at the plugin's first frame, in its units
+		double fps;
+		int draws;       ///< draws per instant
+	};
+	const Scenario scenarios[] = {
+		{ "Resolume: ms from 499 000 000, 60 fps, each instant drawn 3 times", 1000.0, 499e6, 60.0, 3 },
+		{ "Resolume at 30 fps", 1000.0, 499e6, 30.0, 3 },
+		{ "Resolume at 25 fps, drawn twice", 1000.0, 499e6, 25.0, 2 },
+		{ "a ms clock 300 ms ahead of the plugin's first frame, 60 fps, drawn 3 times", 1000.0, 300.0, 60.0, 3 },
+		{ "a seconds host from 0 (oxbow), 60 fps, drawn once", 1.0, 0.0, 60.0, 1 },
+	};
+	constexpr int kInstants         = 40;
+	constexpr int kSettleBy         = 8;
+	constexpr double kStepTolerance = 1e-9;//seconds: the host's ms x 0.001 at 5e5 s is ~6e-11 out
+
+	int failures                            = 0;
+	const std::vector< unsigned char > card = buildCard( W, H, 0 );
+	for( const Scenario& c : scenarios )
+	{
+		Session s;
+		s.plugin.SetQuietForTest( true );
+		if( !s.begin( W, H ) )
+			return failures + report( false, quiet, "%s: InitGL failed", c.name );
+		s.upload( card );
+		std::vector< double > first( kInstants, 0.0 );
+		int moved = 0, settledAt = -1, failed = 0, framesMoved = 0;
+		for( int n = 0; n < kInstants; ++n )
+		{
+			s.plugin.SetTime( c.origin + n * c.perSecond / c.fps );
+			bool instantMoved = false, frameMoved = false;
+			int64_t firstFrame = 0;
+			for( int d = 0; d < c.draws; ++d )
+			{
+				s.plugin.SetWallClockForTest( n / c.fps + 0.001 * d );
+				glBindFramebuffer( GL_FRAMEBUFFER, s.outputFBO );
+				glViewport( 0, 0, W, H );
+				failed += s.plugin.ProcessOpenGL( &s.process ) != FF_SUCCESS ? 1 : 0;
+				const double t     = s.plugin.LastSecondsForTest();
+				const int64_t vf   = s.plugin.LastVideoFrameForTest();
+				if( d == 0 )
+				{
+					first[ n ] = t;
+					firstFrame = vf;
+				}
+				else
+				{
+					instantMoved = instantMoved || t != first[ n ];
+					frameMoved   = frameMoved || vf != firstFrame;
+				}
+			}
+			moved += instantMoved ? 1 : 0;
+			framesMoved += frameMoved ? 1 : 0;
+			if( settledAt < 0 && s.plugin.ClockScaleForTest() == 1.0 / c.perSecond )
+				settledAt = n;
+		}
+		s.end();
+		double worst = 0.0;
+		int worstAt  = 0;
+		for( int n = 1; n < kInstants; ++n )
+		{
+			const double off = std::fabs( first[ n ] - first[ n - 1 ] - 1.0 / c.fps );
+			if( off > worst )
+			{
+				worst   = off;
+				worstAt = n;
+			}
+		}
+		if( !quiet )
+			std::printf( "  %s\n", c.name );
+		failures += report( failed == 0 && moved == 0, quiet,
+		                    "every repeat of an instant reads its first draw's seconds (%d of %d instants moved between draws, %d to another video frame)", moved, kInstants,
+		                    framesMoved );
+		failures += report( settledAt >= 0 && settledAt <= kSettleBy, quiet, "the unit settles on %s by instant %d (at %d)", c.perSecond == 1000.0 ? "milliseconds" : "seconds",
+		                    kSettleBy, settledAt );
+		failures += report( worst <= kStepTolerance, quiet, "every instant steps by the host's 1/%g s, the one the unit settles on included (worst %.3g s off, at instant %d)", c.fps,
+		                    worst, worstAt );
+	}
+
+	//A host clock that never moves (a host that sends one time and keeps
+	//sending it): past kMaxRepeats draws it is a stopped clock, not an
+	//instant drawn again, and the tape must still run, on the wall clock.
+	{
+		Session s;
+		s.plugin.SetQuietForTest( true );
+		if( !s.begin( W, H ) )
+			return failures + report( false, quiet, "stopped clock: InitGL failed" );
+		s.upload( card );
+		double last = 0.0;
+		for( int n = 0; n < kInstants; ++n )
+		{
+			s.plugin.SetTime( 1234.0 );
+			s.plugin.SetWallClockForTest( n / 60.0 );
+			glBindFramebuffer( GL_FRAMEBUFFER, s.outputFBO );
+			s.plugin.ProcessOpenGL( &s.process );
+			last = s.plugin.LastSecondsForTest();
+		}
+		s.end();
+		const double want = ( kInstants - 1 - lowband::Clock::kMaxRepeats ) / 60.0;
+		if( !quiet )
+			std::printf( "  a host clock stuck at one value, 60 draws a second\n" );
+		failures += report( last >= want - 1e-9, quiet, "past %d draws it is a stopped clock and the wall clock runs the tape (%.4f s after %d draws, want >= %.4f)",
+		                    lowband::Clock::kMaxRepeats, last, kInstants, want );
+	}
+	return failures;
+}
+
+//---------------------------------------------------------------------------
+// --construct: the first constructor takes microseconds and touches no disk.
+//
+// Arena 7.29 deinitialises one plugin on another thread while it instantiates
+// the next, and the SDK's prototype is deleted mid-instantiateGL if a
+// constructor is slow. The constructor used to open the diagnostics log:
+// `mkdir -p` through std::system (a fork and an exec, milliseconds) and a
+// line written; and a quote in the log's path was a shell syntax error, so
+// no folder and no log. Now nothing is decided or made until the first line
+// (InitGL's), and the folder is made with mkdir(2).
+//
+// The log opens once a process, so this runs before anything else in its
+// process constructs a plugin. LOWBAND_LOG_DIR (Diag.cpp's override) names a
+// folder in a scratch directory and is changed after the constructor: the
+// log must go where it names at the FIRST LINE, quote and all.
+//---------------------------------------------------------------------------
+bool pathExists( const std::string& path )
+{
+	struct stat st;
+	return ::stat( path.c_str(), &st ) == 0;
+}
+
+/// Every file in a folder, and their text run together.
+std::string folderText( const std::string& dir, std::vector< std::string >& files )
+{
+	std::string all;
+	if( DIR* d = opendir( dir.c_str() ) )
+	{
+		while( dirent* e = readdir( d ) )
+		{
+			if( e->d_name[ 0 ] == '.' )
+				continue;
+			files.push_back( dir + "/" + e->d_name );
+			std::ifstream in( files.back() );
+			all += std::string( std::istreambuf_iterator< char >( in ), std::istreambuf_iterator< char >() );
+		}
+		closedir( d );
+	}
+	return all;
+}
+
+int runConstruct()
+{
+	std::printf( "construct: the first constructor takes microseconds and touches no disk; the log opens on its first line\n" );
+	const char* tmp  = std::getenv( "TMPDIR" );
+	std::string base = std::string( tmp && *tmp ? tmp : "/tmp" ) + "/lbtest-construct-XXXXXX";
+	if( mkdtemp( &base[ 0 ] ) == nullptr )
+		return report( false, false, "could not make a scratch folder (%s)", base.c_str() );
+	const std::string early  = base + "/at construction";
+	const std::string quoted = base + "/an operator's first line";
+	setenv( "LOWBAND_LOG_DIR", ( early + "/logs" ).c_str(), 1 );
+
+	int failures              = 0;
+	constexpr double kLimitUs = 1000.0;
+	const auto start          = std::chrono::steady_clock::now();
+	Lowband* plugin           = new Lowband();
+	const double us           = std::chrono::duration< double, std::micro >( std::chrono::steady_clock::now() - start ).count();
+	failures += report( us < kLimitUs, false, "the process's first constructor took %.0f us (< %.0f)", us, kLimitUs );
+	failures += report( !pathExists( early ), false, "and made no folder (LOWBAND_LOG_DIR named %s/logs)", early.c_str() );
+	delete plugin;
+
+	setenv( "LOWBAND_LOG_DIR", ( quoted + "/logs" ).c_str(), 1 );
+	lowband::diag::info( "lbtest --construct" );
+	std::vector< std::string > files;
+	const std::string text = folderText( quoted + "/logs", files );
+	const bool logged      = files.size() == 1 && text.find( "plugin loaded build=" ) != std::string::npos && text.find( "lbtest --construct" ) != std::string::npos;
+	failures += report( logged, false, "the first line opens the log where LOWBAND_LOG_DIR names then, quote and all (%zu file%s in %s/logs)", files.size(),
+	                    files.size() == 1 ? "" : "s", quoted.c_str() );
+
+	folderText( early + "/logs", files );
+	for( const std::string& f : files )
+		unlink( f.c_str() );
+	for( const std::string& d : { quoted + "/logs", quoted, early + "/logs", early, base } )
+		rmdir( d.c_str() );
+	unsetenv( "LOWBAND_LOG_DIR" );
+	return failures;
+}
+
 const Check kChecks[] = {
 	{ "--carrier", runCarrier, "the recorded FM at sync tip, blanking and white is the format's (counted)", model::kPerturbHi8AtVideo8Tip, "Hi8 written from Video8's sync tip", false },
 	{ "--matched", runMatched, "a deck playing its own format gives back a flat field's level", model::kPerturbRisingOnly, "the demodulator counts rising crossings only", true },
@@ -1880,6 +2598,9 @@ const Check kChecks[] = {
 	{ "--threads", runThreads, "one worker and many give the same picture", model::kPerturbSeedByWorker, "the noise seeded by worker", true },
 	{ "--resize", runResize, "nothing is lost across a resize", model::kPerturbResizeResetsClock, "a resize restarts the clock", true },
 	{ "--alpha", runAlpha, "alpha 1 at Mix 1, the clip's at Mix 0", 0, "", true },
+	{ "--glstate", runGLState, "the host's GL state comes back as it was handed over, and none of it reaches the picture", 0, "", true },
+	{ "--instant", runInstant, "an instant drawn three times is one: the same picture, the engine run once", model::kPerturbEveryDraw, "every draw runs the engine (0.1.0)", true },
+	{ "--clock", runClock, "the host clock as Resolume hands it over: a repeat moves nothing, the unit settles, no step across clocks", 0, "", true },
 };
 
 int runNegative( int W, int H )
@@ -1903,10 +2624,11 @@ int runNegative( int W, int H )
 //---------------------------------------------------------------------------
 // --bench
 //---------------------------------------------------------------------------
-double benchAt( Lowband& plugin, int width, int height, int frames, double fps, size_t& stateBytes )
+double benchAt( Lowband& plugin, int width, int height, int frames, double fps, int repeat, size_t& stateBytes )
 {
 	Session session;
 	session.floatOutput = false;
+	session.repeat      = repeat;
 	for( const NamedParameter& p : listParameters( plugin ) )
 		if( p.index < Lowband::PT_ABOUT_FIRST && p.type != FF_TYPE_BUFFER && p.type != FF_TYPE_EVENT && p.type != FF_TYPE_TEXT )
 			session.plugin.SetFloatParameter( p.index, p.value );
@@ -1938,7 +2660,7 @@ double benchAt( Lowband& plugin, int width, int height, int frames, double fps, 
 	return best;
 }
 
-int runBench( Lowband& plugin, int frames, double fps )
+int runBench( Lowband& plugin, int frames, double fps, int repeat )
 {
 	struct Size
 	{
@@ -1950,12 +2672,14 @@ int runBench( Lowband& plugin, int frames, double fps )
 		{ "1920x1080 ", 1920, 1080 },
 		{ "3840x2160 ", 3840, 2160 },
 	};
-	std::printf( "%d frames each, best of three runs, after a 20-frame warm-up, glFinish both sides, the card uploaded once.\n\n", frames );
-	std::printf( "resolution     ms/frame   equivalent fps   %% of a 60fps frame   state held\n" );
+	std::printf( "%d frames each, best of three runs, after a 20-frame warm-up, glFinish both sides, the card uploaded once.\n", frames );
+	if( repeat > 1 )
+		std::printf( "Each frame drawn %d times at the same host time, as Resolume draws an instant: ms/frame is the instant's.\n", repeat );
+	std::printf( "\nresolution     ms/frame   equivalent fps   %% of a 60fps frame   state held\n" );
 	for( const Size& size : sizes )
 	{
 		size_t bytes    = 0;
-		const double ms = benchAt( plugin, size.width, size.height, frames, fps, bytes );
+		const double ms = benchAt( plugin, size.width, size.height, frames, fps, repeat, bytes );
 		std::printf( "%s    %7.3f       %8.0f            %5.1f%%          %6.2f MB\n", size.name, ms, ms > 0.0 ? 1000.0 / ms : 0.0,
 		             ms / 16.667 * 100.0, static_cast< double >( bytes ) / 1048576.0 );
 	}
@@ -1988,18 +2712,22 @@ void usage()
 		if( c.run != nullptr )
 			std::printf( "  %-18s  %s\n", c.flag, c.help );
 	std::printf(
-		"  --negative          every check above can fail\n"
+		"  --negative          every check above with a negative control can fail\n"
 		"  --perturb BITS      run the checks verbosely against a perturbed model (bits in Model.h)\n"
 		"\n"
 		"  checks that need no GL:\n"
 		"  --names             nothing the host will silently truncate or merge\n"
 		"  --model             the plugin's numbers against the stated ones\n"
+		"  --construct         the first constructor takes microseconds and touches no disk\n"
+		"                      (it runs first in its process: the log opens once a process)\n"
 		"\n"
 		"  --bench             time ProcessOpenGL at 720p, 1080p and 4K, and the state held\n"
 		"  --profile           time the engine alone at 1, 2, 4 and 8 workers\n"
 		"  --dump-shaders DIR  write the exact GLSL the plugin compiles\n"
 		"  --pipe              raw RGBA frames on stdin, raw RGBA frames on stdout\n"
 		"  --script PATH       parameter cues for --pipe: 'frame Name Value'\n"
+		"  --repeat N          draw every frame N times at the same host time, as Resolume\n"
+		"                      does (the output, the preview, thumbnails); --out, --pipe, --bench\n"
 		"  --allow-no-gl       with checks: report SKIP rather than FAIL when no GL context can be made\n"
 		"\n"
 		"  LBTEST_RENDERER=software   use Apple's software renderer (a GPU-less CI runner's)\n" );
@@ -2167,6 +2895,7 @@ int main( int argc, char** argv )
 	int frames     = 90;
 	int failRender = -1;
 	int perturb    = 0;
+	int repeat     = 1;
 	double fps     = 60.0;
 	bool wantList  = false;
 	bool wantBench = false;
@@ -2180,7 +2909,7 @@ int main( int argc, char** argv )
 	std::set< std::string > rendered = { "--negative" };
 	for( const Check& c : kChecks )
 		rendered.insert( c.flag );
-	const std::set< std::string > offline  = { "--names", "--model" };
+	const std::set< std::string > offline  = { "--names", "--model", "--construct" };
 
 	for( int i = 1; i < argc; ++i )
 	{
@@ -2221,6 +2950,8 @@ int main( int argc, char** argv )
 			settings.push_back( argv[ ++i ] );
 		else if( argument == "--perturb" && hasNext )
 			perturb = std::atoi( argv[ ++i ] );
+		else if( argument == "--repeat" && hasNext )
+			repeat = std::atoi( argv[ ++i ] );
 		else if( argument == "--fail-render-at" && hasNext )
 			failRender = std::atoi( argv[ ++i ] );//test hook: verify.sh proves --pipe exits 1 on a failed render
 		else if( argument == "--list" )
@@ -2245,9 +2976,9 @@ int main( int argc, char** argv )
 		}
 	}
 
-	if( width <= 0 || height <= 0 || frames <= 0 || fps <= 0.0 )
+	if( width <= 0 || height <= 0 || frames <= 0 || fps <= 0.0 || repeat <= 0 )
 	{
-		std::fprintf( stderr, "width, height, frames and fps must all be positive\n" );
+		std::fprintf( stderr, "width, height, frames, fps and repeat must all be positive\n" );
 		return 2;
 	}
 
@@ -2269,6 +3000,13 @@ int main( int argc, char** argv )
 		auto requested = [ & ]( const std::string& flag ) {
 			return std::find( checks.begin(), checks.end(), flag ) != checks.end();
 		};
+		//First: it measures its process's FIRST constructor and its first log
+		//line, and every other check constructs a plugin.
+		if( requested( "--construct" ) )
+		{
+			runConstruct();
+			std::printf( "\n" );
+		}
 		if( requested( "--names" ) )
 		{
 			runNames();
@@ -2341,6 +3079,7 @@ int main( int argc, char** argv )
 	Session session;
 	session.floatOutput = false;
 	session.fps         = fps;
+	session.repeat      = repeat;
 	for( const std::string& setting : settings )
 	{
 		std::string error;
@@ -2352,7 +3091,7 @@ int main( int argc, char** argv )
 	session.plugin.SetPerturbForTest( perturb );
 
 	if( wantBench )
-		return finish( runBench( session.plugin, frames < 40 ? 60 : frames, fps ) );
+		return finish( runBench( session.plugin, frames < 40 ? 60 : frames, fps, repeat ) );
 	if( wantProfile )
 		return finish( runProfile( session.plugin, frames < 10 ? 30 : frames ) );
 
