@@ -10,8 +10,12 @@ this works.
 
 A Hi8 tape played back on a Video8 deck, as an FFGL 2.1 effect (`LB01`, shown as
 `SW Lowband`) for Resolume Arena and Avenue. C++17 + GLSL 4.10, CMake, a universal macOS
-`.bundle` and (by CI, untried) a Windows `.dll`. MIT, intended home
-`github.com/stoatworks-labs/lowband`.
+`.bundle` and (by CI) a Windows `.dll`. MIT, at `github.com/stoatworks-labs/lowband`.
+
+Released at **v0.1.0** on 2026-10-04. **v0.1.1** adds six Arena-native presets (below) and
+the fixes under "Resolume's habits, found for v0.1.1" in the traps. On macOS Resolume has
+only driven it through its REST API (v0.1.1's presets, in Arena 7.29); on Windows v0.1.0's
+CI build passed the fleet's Arena gate, and v0.1.1 on Windows: WINDOWS_PENDING.
 
 Built 2026-10-04 in one session at Allan's request ("a new resolume plugin that emulates a
 hi8 tape being played back on a video8 player"), from `specs/SPEC-lowband.md`, with
@@ -114,6 +118,12 @@ actual FM signal and the picture falls out:
 - **Lines are independent** and start from steady state after a 4 µs warm-up from the line
   before them in the same field. That makes the worker count irrelevant to the result,
   and it is close to the truth: the filters' memory is a few microseconds.
+- **Nothing is carried from one frame to the next**, so a resize has nothing to lose: the
+  clock's video frame seeds the noise and the dropouts, and the deck's picture is a function
+  of that field, the controls and the clip's frame. From v0.1.1 one thing is carried from
+  one DRAW to the next: the deck's last picture, which a repeat draw of the same instant with
+  the same deck settings, host size and raster shows again (Lowband.h, "Resolume's habits"
+  below).
 - **A CPU engine.** The FM needs a running phase and the deck is a chain of IIR filters,
   neither of which a fragment shader does well; on the CPU it is exact and testable. The
   GPU does the two resamplings.
@@ -199,11 +209,88 @@ not recompiled, and the "reverted" run still failed. Delete the object file.
 the log-directory override after filament. Renamed `LOWBAND_LOG_DIR` here; gate's and
 colourunder's are left as they are.
 
+### Resolume's habits, found for v0.1.1
+
+Four real defects in v0.1.0, each with a check that fails on v0.1.0's code (the fix
+session ran the new checks against the old tree), and one trap the first fix set for the
+harness.
+
+**Every draw ran the whole deck.** Resolume draws each instant two or more times (the
+output, the preview, thumbnails) with SetTime repeating the same time, and v0.1.0 ran the
+intake, the 6.5 MB read-back, the engine and the upload on every one: `--bench --repeat 3`
+put it at 11.18 / 12.41 / 13.94 ms an instant at 720p / 1080p / 4K, nearly three times
+the per-draw figures the README gave. **The fix is two halves.** `Clock` carries the fleet's
+repeat guard (colourunder 0.2.1's): a host time that moved by under `kRepeatSeconds`
+(0.0005 s; raw units until the unit is voted) and not backwards is the same instant again,
+and moves nothing, not the clock, not the vote's memory, not the last host time, for up to
+`kMaxRepeats` (8) in a row; past that the host clock has stopped and every call counts
+again. `Repeated()` reports it. Then `ProcessOpenGL` decides the redraw: a repeat whose
+`sameDeck` settings (every field the engine reads, the video frame and the test hooks), host
+size and raster match the lines texture's skips the intake, the read-back, the engine and
+the upload, and runs only the display pass, which reads the clip and Mix fresh. Moving Mix
+no longer reruns the engine. `--instant` (5 checks; v0.1.0 failed 3: the engine ran 120
+times for 40 instants drawn three times, once more for a Mix change at a repeat, and 13
+times over 13 draws of a stuck clock); its negative control is `kPerturbEveryDraw`
+(1 << 10), every draw running the engine as v0.1.0 did. **Open:** whether Arena's repeat
+draws pass the same input size. A thumbnail drawn at another size just runs the engine, as
+v0.1.0 did; nobody has measured what Arena does, so no in-Resolume figure is claimed.
+
+**A repeat cache keyed on the instant shows the first picture at a frozen time.** Feed one
+instance different pictures without moving the host time and the first one's deck is shown
+for up to 8 draws: `--matched` rendered its three flat levels at instant 10 on one session
+and failed 8 of 12 once the cache existed. It now renders each level at its own instant.
+**Any check that renders different pictures in one session must move the time.** (In
+Resolume that is a clip changing under a held clock: the picture follows after 8 draws.)
+
+**The frame the unit settled on stepped across the two clocks.** Until the vote settles
+the clock runs on the wall clock; the frame it settled on took its step from the wall
+clock's last reading to the host's time, scaled, and the difference between the two is the
+host's origin, which is anything: one nominal frame with Resolume's huge clock (a jump),
+and with a host clock that started up to half a second before the plugin's first frame,
+believed, a step of that much (0.3 s with the host 300 ms ahead). Now that frame steps on
+the wall clock like the frames before it, and the host's clock is measured from there.
+`--clock` (16 checks; v0.1.0 failed 8: the settling step off by 0.002–0.3 s, and 4 of 40
+instants moving between their draws before the unit settled) runs five hosts with the unit
+left to the vote: Resolume's milliseconds from 499,000,000 at 60, 30 and 25 fps (drawn three,
+three and two times), a millisecond clock 300 ms ahead, and a seconds host from 0 drawn once
+(oxbow); then a host clock that never moves. The vote's wall clock is played exactly
+(`SetWallForTest`, instant n at n / fps, each repeat 1 ms later) so a cadence is reproduced
+without sleeping. It renders at 64×36 whatever `--size` says.
+
+**The host's GL state went back wrong, and came in.** Every `ffglex::Scoped*` binding
+leaves 0 behind, not the host's state, and InitGL leaked too (the shaders and the quad's
+buffers left no vertex array and no array buffer). Measured on v0.1.0: each draw left the
+read framebuffer, the clear colour, the program, the vertex array, the active unit and units
+0 and 1 changed; with the host's blend, scissor and colour mask on, the picture was off in
+172,800 of 230,400 values (by up to 0.75); with a pixel-unpack buffer bound every draw
+failed with a GL error. **`HostGLState` (`source/GLState.h`, two units) goes round all
+three entry points**, InitGL, ProcessOpenGL and DeInitGL: it saves the host's state, turns
+blend, depth, scissor and culling off, writes every channel, unbinds the pixel buffers and
+zeroes the row lengths and skips for the passes, and puts everything back on every return.
+`ClientTransfer` still sets the pixel store round each transfer. `--glstate` (10 checks,
+twice: with and without an unpack buffer bound; v0.1.0 failed 6) dirties everything first,
+runs InitGL, eight instants drawn twice and DeInitGL, and reads every item back after each.
+It has no `Perturb` bit; v0.1.0's failures are its evidence that it can fail.
+
+**The constructor ran a shell.** `diag::init()` made the log folder with `mkdir -p`
+through `std::system()`: 4.9 ms at the first construction, and a quote in the path (in
+`$HOME`, say) a shell syntax error, so no folder and no log. Arena 7.29 deinitialises one
+plugin on another thread while it instantiates the next, and a slow constructor loses the
+SDK's prototype mid-instantiateGL. Now the folder is made with mkdir(2), a component at a
+time, and the path and folder are decided on the first line logged, InitGL's. **Never call
+`diag::init` from the constructor.** But don't write that the constructor touches no disk:
+inside Resolume the first instance installs the bundled presets, and their logger
+(`presetLog`) calls `diag::init` itself so its line isn't lost. `--construct` times the
+process's FIRST constructor (9 µs against a 1 ms bound, no folder) and checks that the first
+line opens the log where `LOWBAND_LOG_DIR` names at that moment, through a path with a quote
+and a space; `main()` runs it before anything else constructs a plugin.
+
 ---
 
 ## What is actually verified
 
-On this Mac (`tools/verify.sh`, fresh universal build, all green 2026-10-04):
+On this Mac (`tools/verify.sh`, fresh universal build, all green 2026-10-04, and again for
+v0.1.1 on 2026-11-29 with the additions below):
 
 - `--carrier`: counted crossings, every format and standard: Video8 PAL 4.1997 / 4.5600 /
   5.3999 MHz (tip, blanking, white), Hi8 PAL 5.6988 / 6.3001 / 7.7001.
@@ -226,20 +313,55 @@ On this Mac (`tools/verify.sh`, fresh universal build, all green 2026-10-04):
 - The bundle: universal, `plugMain` exported, plist, ad-hoc signature; oxbow sees
   `SW Lowband` / `LB01` / effect and renders 120 frames.
 
+### Added for v0.1.1 (2026-11-29, same machine)
+
+`tools/verify.sh` green against a fresh universal build: 18 checks per raster (was 16:
+`--glstate` and `--instant` join all four physics loops), a "host" step, the pipe's repeat
+check, a second bench table and the "Arena presets" step, the oxbow step included.
+
+- `--glstate`: InitGL, eight instants drawn twice and DeInitGL under a dirtied host hand
+  every item back, with and without an unpack buffer bound; no draw fails; the last frame
+  is a clean context's, value for value (v0.1.0: 6 of 10 failed).
+- `--instant`: 40 instants drawn three times are the pictures drawn once, the engine run
+  40 times; Mix at a repeat changes the picture and runs nothing; Tape Noise or the host's
+  size at a repeat runs it once and gives a fresh instance's picture; a stuck clock runs it
+  5 times over 13 draws and ends on the clip's last frame (v0.1.0: 3 of 5 failed).
+- The host step: `--construct` 9 µs, no folder, the first line through a quoted path
+  (v0.1.0: 3 of 3 failed, 4,909 µs); `--clock` 16 of 16 (v0.1.0: 8 failed, the settling
+  step up to 0.3 s off).
+- The pipe: 30 frames each drawn three times at their host time (`--repeat 3`) are the
+  stream drawn once, byte for byte. By hand, once: the stream drawn once is v0.1.0's.
+- `--negative`: 13, all fail (was 12).
+- Bench: drawn once 3.71 / 4.08 / 4.53 ms, drawn three times 3.74 / 4.14 / 5.37 ms an
+  instant (v0.1.0 at three draws: 11.18 / 12.41 / 13.94). See Performance.
+- Arena presets: verify.sh's step runs the kit's `build . --check`: the compiled-in XML is
+  what `presets/arena.json` says.
+- The demo: `check_port` 11 scenarios, 44 frames (13 repeat draws), 48,568,320 floats
+  bit-identical (see Browser demo).
+- **In Arena 7.29 on macOS**, through its REST API: the plugin loaded, all six presets are
+  listed and each recalls exactly (`arena_presets.py check`), and each was drawn there as a
+  still on a test picture (`arena_presets.py shots`). None was checked moving.
+
 **Assumed, not verified:** everything in "Decisions" marked unconfirmed; that the look
 matches a real Video8 deck (no capture was found); the colour path beyond being common
-to both tapes; anything about Resolume.
+to both tapes; anything about Resolume beyond v0.1.0's Windows gate (in "Not done") and
+v0.1.1's presets over REST (above). The repeat saving, the clock and `HostGLState` are
+proven by the harness against what Arena is known to do, not watched in Arena, and whether
+Arena's repeat draws come at one input size is unknown.
 
 ### Negative controls and the mutation test
 
-Each physics check has a `model::Perturb` bit that must make it fail (`--negative` runs
-them all; every one fails as it should, at every raster and on the software renderer):
+Each physics check, and from v0.1.1 `--instant`, has a `model::Perturb` bit that must make
+it fail (`--negative` runs them all, 13 check and bit pairs, 12 before v0.1.1; every one
+fails as it should, at every raster and on the software renderer):
 Hi8 from Video8's tip → `--carrier`; rising crossings only → `--matched`; the tape's map
 in the Video8 deck → `--gain`; the tape's emphasis in the Video8 deck → `--emphasis` and
 `--clamp`; a Video8 band as wide as Hi8's → `--threshold` and `--streak`; the other
 standard's writing speed → `--wallace`; no delay compensation → `--registration`; a
 dropout two lines down → `--dropout`; noise seeded by worker → `--threads`; a resize that
-restarts the clock → `--resize`.
+restarts the clock → `--resize`; every draw runs the engine (`kPerturbEveryDraw`, as
+v0.1.0 did) → `--instant`. `--glstate`, `--clock` and `--construct` have no bit: each
+failed on v0.1.0's code (see the traps).
 
 Mutations, each made by hand, seen to fail, reverted: in the shipped GLSL, the intake's Y'
 weight 0.587 → 0.578 fails `--intake` (8.1e-3 off against 2e-6); in the engine, one
@@ -270,17 +392,37 @@ Every check passes at 320×180, 960×540 and 1280×720, and on Apple's software 
 - `--resize`: four ulps of the value for the GPU's display pass (gate's rule); the deck is
   the CPU's and identical.
 - `--alpha`: exact.
+- `--glstate`, `--instant` (v0.1.1): pictures compared within four float ulps of the value,
+  `--resize`'s allowance for the software renderer (equal on this Mac's GPU); the GL items
+  and the engine-run counts exactly. Restoring state is API, not raster.
+- `--clock` (v0.1.1): no picture is compared, and it renders at 64×36 whatever `--size`
+  says; each instant's step against the host's 1 / fps within 1e-9 s (the host's
+  milliseconds × 0.001 at 5e5 s are about 6e-11 out); the unit settled by the 8th instant.
+- `--construct` (v0.1.1): no GL; under 1 ms, where a fork and an exec is several ms and the
+  parameter table µs.
 
 ---
 
 ## Performance
 
 `lbtest --bench` at the defaults: 3.9 / 4.2 / 5.3 ms a frame at 720p / 1080p / 4K (23–32 %
-of a 60 fps frame) on this Mac while other builds ran. `lbtest --profile`: the engine is
+of a 60 fps frame) on this Mac while other builds ran (v0.1.0, 2026-10-04). Those are **per
+draw**, and Resolume draws every instant two or more times, so in Resolume v0.1.0 cost two
+to three times that. From v0.1.1, `--bench --repeat N` draws each frame N times at one host
+time and reports ms an instant. Old against new in one session (2026-11-29), 720p / 1080p /
+4K: drawn three times 11.18 / 12.41 / 13.94 → 3.74 / 4.14 / 5.37 ms; drawn once 3.82 / 3.97 /
+4.47 → 3.71 / 4.08 / 4.53. The 4K gap between once and three times (0.8 ms) is two more
+display passes at 4K. verify.sh prints both tables. A repeat at another host size runs the
+engine, so the saving in Resolume depends on whether its preview and thumbnails come at the
+output's size, which nobody has measured. `lbtest --profile`: the engine is
 14 ms on one worker, 2.6 ms on eight; with no clog and no noise 1.9 ms. The rest is the GPU
 intake, the synchronous read-back (6.5 MB of RGBA32F) and the upload. Ways down, not taken:
 a pixel-buffer read-back a frame late (a frame of latency — slowscan does it, an ordinary
 effect should not), half floats for the transfers, a shorter clog FIR at small spacings.
+
+**The engine's workers are started and joined inside each frame's run**, not pooled: about
+45 µs, 1.7 % of the 2.6 ms. Looked at for v0.1.1 and left alone; TSan is clean
+(`--instant`, `--resize`, `--threads`).
 
 **Windows is unmeasured.** The lane loops rely on auto-vectorisation; clang does it here,
 MSVC may not, and then the engine could be several times slower. An SSE path for
@@ -326,6 +468,11 @@ page refuses to start without `EXT_color_buffer_float`.
 `demo/model.js`, with the constructor's parameters (`DECLARATIONS`), the head of
 `ProcessOpenGL` (`Instance.beginFrame`: the settings, the raster, the clock, the video frame)
 and its two passes (`passes()`); Dsp.cpp in `demo/dsp.js`; Engine.cpp in `demo/engine.js`.
+From v0.1.1 `Clock` carries the repeat guard (`kRepeatSeconds`, `kMaxRepeats`; its
+constructor sets the last host time and the repeat run, which `reset()` keeps, as
+`Clock::Reset` does) and `beginFrame` makes the redraw decision (`sameDeck`, the lines
+texture's settings and host size) and returns `redraw`. Only `check_port` reads it: the page
+schedules its own frames, draws each once and ignores `redraw`, so its picture is unchanged.
 The plugin runs eight lines in lock step, one a SIMD lane; no lane reads another and a line's
 seed is its row, so the port runs one line at a time with the same arithmetic. Every C++
 `float` operation is one `Math.fround`, in the C++'s order (by Figueroa, double rounding is
@@ -345,13 +492,18 @@ every uniform, texture and framebuffer, and a `glReadPixels` that hands the plug
 the script wrote), compiles that with the plugin's own Engine, Model, Dsp, Controls and Clock,
 and compares: the declarations and groups; every filter's float coefficients and steady
 states, the rasters, the clog taps, sigma, the dropouts and line seeds; all 65,536 Gaussian
-table entries; and over 10 scenarios and 25 frames (the defaults at 1280×720, matched decks,
+table entries; and over 11 scenarios and 44 frames (the defaults at 1280×720, matched decks,
 NTSC with a full clog, Sync AGC and Mix, a Video8 tape on a Hi8 deck at 30 dropouts a
 frame, out-of-range intakes, fractional options, the clock's backward jump, gap and stall,
-a 7×3 host) the clock, the video frame, the settings, the sync depth, gain and porch, both
-passes and **every one of 38,877,696 uploaded floats: bit-identical** at `-ffp-contract=off`,
-and identical to the x86_64 slice (`-O3 -arch x86_64` under Rosetta). The same frame split
-1, 3, 5 or 7 ways is the same picture. ~14 s. Mutations of the port caught (scratch copies):
+a 7×3 host, and from v0.1.1 repeat draws: an instant drawn again, a 0.2 ms step, Mix and
+Tape Noise changed at a repeat, a stopped clock) the clock, the video frame, the settings,
+the sync depth, gain and porch, both passes and **every one of 48,568,320 uploaded floats:
+bit-identical** at `-ffp-contract=off`, and identical to the x86_64 slice (`-O3 -arch x86_64`
+under Rosetta). 13 of the 44 frames are repeat draws the port shows again (12 in the new
+scenario, and the clock scenario's stall at 2.4 s), and on each the plugin must read back,
+run and upload nothing. The same frame split 1, 3, 5 or 7 ways is the same picture. ~16 s
+(10 scenarios, 25 frames and 38,877,696 floats before v0.1.1). Mutations of the port caught
+(scratch copies, v0.1.0):
 a B-spline weight 4 → 5, one Newton step instead of two, the deck de-emphasising with the
 tape's tau, 23 clog half-taps, the Gaussian table at i + 0.49, the noise seed's salt, Tape
 Noise's 46 dB top to 45, Dropouts in the Deck group, Head Clog's default 0.41, the porch
@@ -361,8 +513,9 @@ floor (5 % of the sync), which no reachable setting makes bind.
 
 **What is not bit-identical, and why.**
 - **The arm64 slice fuses multiply-adds** (clang's default `-ffp-contract=on` at `-O3`);
-  JavaScript cannot. Against it 22.9 M of the 38.9 M floats differ in their last bits and
-  450 by more than 1/255 (at most 2.6), every one of them in a scenario with tape noise and
+  JavaScript cannot. Against it 29.0 M of the 48.6 M floats differ in their last bits and
+  851 by more than 1/255 (at most 2.6; v0.1.0's ten scenarios: 22.9 M of 38.9 M, and 450),
+  every one of them in a scenario with tape noise and
   picture detail: the demodulator at its threshold, where one rounding can add or lose a
   zero crossing (a reading, not traced sample by sample). With no noise the largest
   difference is 6e-6. The plugin's own two slices differ from each other the same way.
@@ -409,6 +562,17 @@ redraw would never be computed. refport's `glGetIntegerv` writes one value excep
 overwrite the neighbours. Headless Chrome needs ANGLE on Metal (`--use-gl=angle
 --use-angle=metal --enable-gpu --ignore-gpu-blocklist`); cdpshot.py's default has no WebGL2.
 
+From v0.1.1: **a redraw frame writes no upload file.** refport only writes the upload when
+the plugin uploads, so `check_port.mjs` fails a frame where the plugin wrote one and the port
+showed its last picture again, and a frame where the plugin wrote none and the port ran the
+engine: the redraw decision is compared exactly, not inferred. **`PARAMS p0 .. p7`** on
+refport's stdin, before a frame's time line, sets the eight floats from that frame on (the
+repeat scenario changes Mix and Tape Noise mid-instant); refport reads a token and checks
+for it. **The pasted constructor now ends with `installBundled( &presetLog )`**, and the
+pasted ProcessOpenGL opens with a `HostGLState`: refport carries do-nothing stand-ins for
+all three (`stoatworks::arena_presets::installBundled`, a static `presetLog`, an empty
+`HostGLState`), since the recorder doesn't model that state and the page doesn't need it.
+
 Deploy: push to main (`.github/workflows/deploy.yml`) or `cf-run npx wrangler deploy` from
 the repo root. The host is a Worker **route** over a proxied `AAAA 100::` record made through
 the API on 2026-10-04, not a custom domain: the zone is at Cloudflare's limit of 100. Delete
@@ -417,17 +581,65 @@ that record and the page goes dark while deploys stay green. Verify by content:
 
 ---
 
+## Arena-native presets (v0.1.1)
+
+Six presets in Resolume's own preset menu, written by the fleet kit
+(`~/Projects/infrastructure/stoatworks-backend/resolume-presets/`): Wrong Deck (the
+defaults), Wrong Deck with AGC (Tape Noise 0.4, Dropouts 0.1, Head Clog 0.25, Sync AGC on),
+Home Video8 (Video8 on Video8, 0.3 / 0.1 / 0.15), Hi8 Camcorder (Hi8 on Hi8, 0.25 / 0.08 /
+0.15), Clogged Heads (Hi8 on Video8, 0.75 / 0.3 / Head Clog 1) and Chewed Tape (Video8 on
+Video8, 0.85 / 0.6 / 0.6). Every one sets Recording, Deck, Tape Noise, Dropouts, Head Clog
+and Sync AGC. Ledger keyed `LB01`. Three facts the presets lean on, worth keeping in the
+docs: Head Clog shows only with Tape Noise above 0; with Deck on Hi8 both tapes play
+cleanly, so the wrong-deck look needs Recording Hi8 with Deck Video8; Sync AGC matters
+mostly when deck and tape don't match.
+
+- **There is no Preset control, so every preset is Arena-only and `presets/arena.json` is
+  written by hand.** Edit it, then run
+  `python3 ~/Projects/infrastructure/stoatworks-backend/resolume-presets/arena_presets.py build <worktree>`,
+  which writes `presets/arena/**.xml`. `cmake/ArenaPresets.cmake`
+  (`arena_presets_embed(lowband_core … LB01)`) compiles that in, so commit both: the build
+  needs nothing but CMake. verify.sh's "Arena presets" step runs the kit's `build . --check`
+  and fails if the XML is stale; it is skipped loudly when the kit is missing
+  (`ARENA_PRESETS_KIT` overrides the path).
+- **Choices are written by option NAME** ("Hi8", "Video8"), looked up in
+  `presets/arena-schema.json`'s stored values, never by position.
+- **`keep` (no preset touches them):** Standard (PAL or NTSC is the show's raster, not a
+  look), Mix and Arena's own Opacity. The About block is text and buttons: never carried.
+- **Against a running Arena:** `arena_presets.py harvest <worktree>` re-reads the control
+  list into `presets/arena-schema.json` (redo it when a control changes); `check` and
+  `shots` need Arena restarted on the new build, because it reads the preset folder once,
+  at startup.
+- **The install:** the constructor calls `installBundled` once per process, only inside
+  Arena or Avenue (so inside Resolume the first constructor can touch the disk, and its
+  logger opens the log). It replaces only a preset it wrote and the user hasn't edited, and
+  never deletes one, so a renamed or dropped preset stays on users' disks: keep the names
+  stable. `STOATWORKS_ARENA_PRESETS=off` stops it. `source/ArenaPresets.{h,cpp}` and
+  `cmake/ArenaPresets.cmake` are vendored by the kit's `sync.sh`: fix the master, never here.
+- Names are file names: Arena drops commas from a listed name, and the kit's `build`
+  refuses one.
+- In Arena 7.29 on macOS all six were listed, recalled exactly and drawn as stills on a
+  test picture, never watched moving.
+
+---
+
 ## Not done
 
 Released as v0.1.0 on 4 October 2026: registered in the fleet's three tables, so
 `StoatworksAbout*.h`, `ATTRIBUTIONS.md` and the issue forms are GENERATED (`sync-about`,
 `sync-attributions`, `sync-issue-templates` in stoatworks-backend) — edit the tables, not
-the files.
+the files. v0.1.1 (the presets and the host fixes) is next.
 
-- **Never loaded into Resolume on macOS.** On Windows, the Arena gate (plugin-bench, Arena
-  7.27.1, Mesa llvmpipe, no GPU) passed a CI build: 14 controls match, 7 of 9 move the
-  picture. Dropouts and Standard read inconclusive there, because the noise is fresh every
-  frame and the gate compares single frames: the gate's limit, not a dead control
-  (`tools/sweep.py` shows both live).
+- **In Resolume, only driven through REST, and through the Windows gate's still.** On
+  macOS, v0.1.1 loaded in Arena 7.29 and its six presets were listed, recalled exactly and
+  drawn as stills; v0.1.0 never met Resolume on macOS. The repeat redraw, the clock switch,
+  `HostGLState` and the quiet constructor are proven by the harness, not watched in Arena.
+  On Windows, the Arena gate (plugin-bench, Arena 7.27.1, Mesa llvmpipe, no GPU) passed
+  v0.1.0's CI build: 14 controls match, 7 of 9 move the picture. Dropouts and Standard read
+  inconclusive there, because the noise is fresh every frame and the gate compares single
+  frames: the gate's limit, not a dead control (`tools/sweep.py` shows both live).
+  v0.1.1 on Windows: WINDOWS_PENDING.
+- Whether Arena's repeat draws pass the same input size is unanswered; a draw at another
+  size runs the engine.
 - Windows' CPU cost is unmeasured (MSVC may not vectorise the lane loops).
-- No OpenFX port or presets.
+- No OpenFX port and no Preset control (the six presets are Arena-only).
