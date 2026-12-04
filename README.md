@@ -13,7 +13,7 @@
 > as stills on a test picture, never watched moving. Otherwise the one host it's run in on
 > macOS is [oxbow](https://github.com/stoatworks-labs/oxbow), a real FFGL host that isn't
 > Resolume. On Windows a CI build of v0.1.0 loads, registers and renders in Resolume Arena
-> 7.27.1 on software rendering; v0.1.1 on Windows: WINDOWS_PENDING.
+> 7.27.1 on software rendering; v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 
 A Hi8 tape played back on a Video8 deck, as an FFGL effect for
 [Resolume](https://resolume.com) Arena and Avenue. It's the wrong tape in the wrong deck,
@@ -303,7 +303,7 @@ Resolume. v0.1.0 was never loaded into Resolume on macOS.
 
 ### In Resolume, on Windows
 
-v0.1.1 on Windows: WINDOWS_PENDING.
+v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 
 The fleet's Arena gate (`plugin-bench`) loaded a CI build of v0.1.0 into Resolume Arena
 7.27.1 on a Windows VM with no GPU (Mesa llvmpipe), 4 October 2026: 9 passed, 0 failed.
@@ -320,7 +320,7 @@ that floor. Software rendering says nothing about a GPU, or about speed.
 - **In Resolume, only driven through Arena's REST API.** On macOS, v0.1.1's presets were
   listed, recalled and drawn as stills in Arena 7.29; nobody has watched it moving in Arena's
   window or in a show. On Windows only v0.1.0, on a VM with no GPU.
-  v0.1.1 on Windows: WINDOWS_PENDING.
+  v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 - **Whether Arena's repeat draws come at one size** is an open question. The saving above
   holds when they do; a thumbnail drawn at another size runs the whole engine, as v0.1.0 did.
 - **Never compared with a real deck.** I couldn't find a capture of a Hi8 tape on a Video8

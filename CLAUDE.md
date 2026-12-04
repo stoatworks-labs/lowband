@@ -196,7 +196,7 @@ place to edit.
   presets listed and recalled exactly (`arena_presets.py check`) and drawn as stills
   (`shots`), never checked moving. The v0.1.1 fixes are proven by the harness, not in
   Arena. Windows: v0.1.0 through the Arena gate (no GPU).
-  v0.1.1 on Windows: WINDOWS_PENDING.
+  v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 - Whether Arena's repeat draws pass the same input size is unknown; a draw at another size
   runs the engine.
 - Windows' CPU cost unknown. No OpenFX port, no Preset control (the six presets are

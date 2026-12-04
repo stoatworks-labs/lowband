@@ -15,7 +15,7 @@ A Hi8 tape played back on a Video8 deck, as an FFGL 2.1 effect (`LB01`, shown as
 Released at **v0.1.0** on 2026-10-04. **v0.1.1** adds six Arena-native presets (below) and
 the fixes under "Resolume's habits, found for v0.1.1" in the traps. On macOS Resolume has
 only driven it through its REST API (v0.1.1's presets, in Arena 7.29); on Windows v0.1.0's
-CI build passed the fleet's Arena gate, and v0.1.1 on Windows: WINDOWS_PENDING.
+CI build passed the fleet's Arena gate, and v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 
 Built 2026-10-04 in one session at Allan's request ("a new resolume plugin that emulates a
 hi8 tape being played back on a video8 player"), from `specs/SPEC-lowband.md`, with
@@ -638,7 +638,7 @@ the files. v0.1.1 (the presets and the host fixes) is next.
   v0.1.0's CI build: 14 controls match, 7 of 9 move the picture. Dropouts and Standard read
   inconclusive there, because the noise is fresh every frame and the gate compares single
   frames: the gate's limit, not a dead control (`tools/sweep.py` shows both live).
-  v0.1.1 on Windows: WINDOWS_PENDING.
+  v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 - Whether Arena's repeat draws pass the same input size is unanswered; a draw at another
   size runs the engine.
 - Windows' CPU cost is unmeasured (MSVC may not vectorise the lane loops).

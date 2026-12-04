@@ -35,7 +35,7 @@ captured from Resolume.*
 > 14 host controls matching what the plugin declares, and 7 of the 9 that can move the picture
 > shown doing so. Dropouts and Standard couldn't be shown there: the tape noise changes every
 > frame, and their change to a single frame was no bigger than that. It's on software rendering,
-> so it says nothing about a GPU or about speed. v0.1.1 on Windows: WINDOWS_PENDING.
+> so it says nothing about a GPU or about speed. v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 > Try it on a spare layer before you put it in a show.
 >
 > This codebase was created with AI assistance, directed and reviewed by a human author.
@@ -353,7 +353,7 @@ afterwards, so Resolume's blend and upload settings no longer change its picture
   its six presets are listed, recalled exactly and drawn as stills on a test picture; nobody has
   watched it moving in Arena's window. Everything numeric, the v0.1.1 fixes included, was
   compiled, rendered and measured offline against the real plugin class in a headless CGL
-  context, plus an `oxbow` load. v0.1.1 on Windows: WINDOWS_PENDING.
+  context, plus an `oxbow` load. v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 - **Whether Resolume draws its preview and thumbnails at the output's size** isn't known. A draw at
   another size runs the whole tape and deck again, as v0.1.0 did on every draw.
 - **Never seen on camera footage**, only on Resolume's bundled CG loops.
