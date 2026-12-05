@@ -28,15 +28,15 @@ Resolume. Resolume's bundled demo clip Metalive at the defaults.</sub>
 
 ## Download
 
-**[v0.1.0](https://github.com/stoatworks-labs/lowband/releases/tag/v0.1.0)** — prebuilt for macOS and Windows. Pick your platform:
+**[v0.1.1](https://github.com/stoatworks-labs/lowband/releases/tag/v0.1.1)** — prebuilt for macOS and Windows. Pick your platform:
 
 <details>
 <summary><b>macOS</b> — Universal (Apple Silicon + Intel)</summary>
 
 | Build | Download | Size |
 | --- | --- | --- |
-| Universal (Apple Silicon + Intel) · .dmg disk image | [`lowband-0.1.0-macos-universal.dmg`](https://github.com/stoatworks-labs/lowband/releases/download/v0.1.0/lowband-0.1.0-macos-universal.dmg) | 259 KB |
-| Universal (Apple Silicon + Intel) · .zip archive | [`lowband-macos-universal.zip`](https://github.com/stoatworks-labs/lowband/releases/latest/download/lowband-macos-universal.zip) | 219 KB |
+| Universal (Apple Silicon + Intel) · .dmg disk image | [`lowband-0.1.1-macos-universal.dmg`](https://github.com/stoatworks-labs/lowband/releases/download/v0.1.1/lowband-0.1.1-macos-universal.dmg) | 301 KB |
+| Universal (Apple Silicon + Intel) · .zip archive | [`lowband-macos-universal.zip`](https://github.com/stoatworks-labs/lowband/releases/latest/download/lowband-macos-universal.zip) | 252 KB |
 
 </details>
 
@@ -45,8 +45,8 @@ Resolume. Resolume's bundled demo clip Metalive at the defaults.</sub>
 
 | Build | Download | Size |
 | --- | --- | --- |
-| x64 · .exe installer | [`lowband-0.1.0-windows-x86_64-setup.exe`](https://github.com/stoatworks-labs/lowband/releases/download/v0.1.0/lowband-0.1.0-windows-x86_64-setup.exe) | 236 KB |
-| x64 · .zip archive | [`lowband-windows-x86_64.zip`](https://github.com/stoatworks-labs/lowband/releases/latest/download/lowband-windows-x86_64.zip) | 132 KB |
+| x64 · .exe installer | [`lowband-0.1.1-windows-x86_64-setup.exe`](https://github.com/stoatworks-labs/lowband/releases/download/v0.1.1/lowband-0.1.1-windows-x86_64-setup.exe) | 282 KB |
+| x64 · .zip archive | [`lowband-windows-x86_64.zip`](https://github.com/stoatworks-labs/lowband/releases/latest/download/lowband-windows-x86_64.zip) | 157 KB |
 
 </details>
 
